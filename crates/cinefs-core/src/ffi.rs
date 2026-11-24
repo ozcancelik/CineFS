@@ -497,6 +497,7 @@ impl From<CineFsLook> for crate::look::ClipLook {
             clarity: c.clarity,
             highlight_recovery: c.highlight_recovery != 0,
             apply_to_dng: c.apply_to_dng != 0,
+            playback_fps: crate::look::FpsChoice::Auto,
         }
     }
 }
@@ -537,5 +538,77 @@ pub unsafe extern "C" fn cinefs_clip_look_set(
     let Some(h) = handle.as_ref() else { return 0 };
     let Some(clip) = h.vfs.clips.get(clip_index) else { return 0 };
     let Some(look) = look.as_ref() else { return 0 };
-    clip.set_look((*look).into()) as u32
+    // The frame rate is set separately (`cinefs_clip_fps_set`): keep it.
+    let look = crate::look::ClipLook { playback_fps: clip.look().playback_fps, ..(*look).into() };
+    clip.set_look(look) as u32
+}
+
+/// A clip's frame rates. `choice`: 0 = Auto (global rule), 1 = Native, 2 = `num / den`.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct CineFsClipFps {
+    /// Recorded frame rate.
+    pub capture: f64,
+    /// Rate the clip plays and is delivered at (equals `capture` when not conformed).
+    pub playback: f64,
+    pub choice: u32,
+    pub num: u32,
+    pub den: u32,
+}
+
+/// Reads clip `clip_index`'s frame rates into `out`. Returns 1 on success.
+#[no_mangle]
+pub unsafe extern "C" fn cinefs_clip_fps_get(
+    handle: *const CineFsMountHandle,
+    clip_index: usize,
+    out: *mut CineFsClipFps,
+) -> u32 {
+    use crate::look::FpsChoice;
+    let Some(h) = handle.as_ref() else { return 0 };
+    let Some(clip) = h.vfs.clips.get(clip_index) else { return 0 };
+    let Some(out) = out.as_mut() else { return 0 };
+    let (choice, num, den) = match clip.look().playback_fps {
+        FpsChoice::Auto => (0, 0, 0),
+        FpsChoice::Native => (1, 0, 0),
+        FpsChoice::Rate(n, d) => (2, n, d),
+    };
+    *out = CineFsClipFps { capture: clip.clip.fps_f64(), playback: clip.playback_fps(), choice, num, den };
+    1
+}
+
+/// Sets clip `clip_index`'s playback frame rate (`choice` as in [`CineFsClipFps`]). Returns 1
+/// when the DNG output changed (refresh the clip in the editing application), 0 otherwise.
+#[no_mangle]
+pub unsafe extern "C" fn cinefs_clip_fps_set(
+    handle: *const CineFsMountHandle,
+    clip_index: usize,
+    choice: u32,
+    num: u32,
+    den: u32,
+) -> u32 {
+    use crate::look::FpsChoice;
+    let Some(h) = handle.as_ref() else { return 0 };
+    let Some(clip) = h.vfs.clips.get(clip_index) else { return 0 };
+    let playback_fps = match choice {
+        1 => FpsChoice::Native,
+        2 => FpsChoice::Rate(num, den),
+        _ => FpsChoice::Auto,
+    };
+    clip.set_look(crate::look::ClipLook { playback_fps, ..clip.look() }) as u32
+}
+
+/// Sets the global rule that conforms high-frame-rate clips (>= 47 fps) to `num / den` fps
+/// (`num` 0 = off). Applies to clips mounted later; call `cinefs_mount_refresh_conform` for
+/// mounted ones.
+#[no_mangle]
+pub extern "C" fn cinefs_set_conform_rule(num: u32, den: u32) {
+    crate::look::set_conform_rule((num > 0 && den > 0).then_some((num, den)));
+}
+
+/// Re-applies the global conform rule to the clips of `handle`. Returns how many clips changed
+/// their playback rate.
+#[no_mangle]
+pub unsafe extern "C" fn cinefs_mount_refresh_conform(handle: *const CineFsMountHandle) -> u32 {
+    let Some(h) = handle.as_ref() else { return 0 };
+    h.vfs.refresh_conform().len() as u32
 }

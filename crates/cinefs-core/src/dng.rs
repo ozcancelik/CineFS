@@ -134,6 +134,9 @@ pub struct DngTemplate {
     baseline_exposure_offset: usize,
     /// `AsShotNeutral` written for every frame when a look overrides the white balance.
     wb_override: Option<[u8; 24]>,
+    frame_rate_offset: usize,
+    /// Rate the per-frame `TimeCodes` count at (the conformed rate when there is one).
+    tc_fps: u32,
 }
 
 #[derive(Clone)]
@@ -461,6 +464,7 @@ impl DngTemplate {
         let mut timecode_offset = 0usize;
         let mut as_shot_neutral_offset = 0usize;
         let mut baseline_exposure_offset = 0usize;
+        let mut frame_rate_offset = 0usize;
 
         // Write IFD0
         header_bytes.extend_from_slice(&(ifd0.len() as u16).to_le_bytes());
@@ -479,6 +483,7 @@ impl DngTemplate {
                 50728 => as_shot_neutral_offset = value_pos,
                 50730 => baseline_exposure_offset = value_pos,
                 51043 => timecode_offset = value_pos,
+                51044 => frame_rate_offset = value_pos,
                 _ => {}
             }
 
@@ -553,7 +558,25 @@ impl DngTemplate {
             iso_offset,
             baseline_exposure_offset,
             wb_override: None,
+            frame_rate_offset,
+            tc_fps: clip.fps_rounded(),
         }
+    }
+
+    /// Writes the playback rate into `FrameRate` (`None` = the capture rate) and makes the
+    /// per-frame `TimeCodes` count at it, starting from the same time of day. Header-only.
+    pub fn set_frame_rate(&mut self, clip: &MlvClip, rate: Option<(u32, u32)>) {
+        let (num, den) = match rate {
+            Some((n, d)) => (n as i32, d as i32),
+            None if clip.fps_denom > 0 && clip.fps_nom > 0 => (clip.fps_nom as i32, clip.fps_denom as i32),
+            None => (24, 1),
+        };
+        self.header_bytes[self.frame_rate_offset..self.frame_rate_offset + 8]
+            .copy_from_slice(&encode_srational(num, den));
+        self.tc_fps = match rate {
+            Some((n, d)) => ((n as f64 / d as f64).round() as u32).max(1),
+            None => clip.fps_rounded(),
+        };
     }
 
     /// Writes a look's metadata into the template: `BaselineExposure` and, when the look
@@ -646,7 +669,7 @@ impl DngTemplate {
         let tc = encode_smpte_timecode(
             frame_index as u64,
             clip.rtci.seconds_since_midnight(),
-            clip.fps_rounded(),
+            self.tc_fps,
         );
         hdr[self.timecode_offset..self.timecode_offset + 8].copy_from_slice(&tc);
 

@@ -184,6 +184,7 @@ mod win_gui {
         cinefs_core::stripes::set_stripe_mode(s.stripes);
         STRETCH_MODE.store(s.stretch_mode, std::sync::atomic::Ordering::Relaxed);
         cinefs_core::mlv::set_stretch_override(stretch_override_for(s.stretch_mode));
+        cinefs_core::look::set_conform_rule(conform_rate(s.conform_rule));
         s
     }
 
@@ -206,6 +207,7 @@ mod win_gui {
         s.bad_pixels = cinefs_core::bad_pixels::bad_pixel_mode();
         s.stripes = cinefs_core::stripes::stripe_mode();
         s.stretch_mode = STRETCH_MODE.load(std::sync::atomic::Ordering::Relaxed);
+        s.conform_rule = conform_rule_index();
         if let Err(e) = s.save(&settings_path()) {
             cinefs_core::log_warn!("Could not save settings: {e}");
         }
@@ -236,6 +238,57 @@ mod win_gui {
     const ID_STRIPES_OFF: usize = 342;
     /// `ID_OVERRIDE_BASE + stretch mode` (0..=4).
     const ID_OVERRIDE_BASE: usize = 330;
+
+    /// `ID_CONFORM_BASE + n`: high-frame-rate rule (0 = off, n = `PLAYBACK_RATES[n - 1]`).
+    const ID_CONFORM_BASE: usize = 350;
+
+    /// Rate of high-frame-rate rule `idx` (0 = off).
+    fn conform_rate(idx: u8) -> Option<(u32, u32)> {
+        (idx as usize).checked_sub(1).and_then(|i| cinefs_core::look::PLAYBACK_RATES.get(i).copied())
+    }
+
+    /// Index of the active high-frame-rate rule (0 = off).
+    fn conform_rule_index() -> u8 {
+        cinefs_core::look::conform_rule()
+            .and_then(|r| cinefs_core::look::PLAYBACK_RATES.iter().position(|&p| p == r))
+            .map_or(0, |i| i as u8 + 1)
+    }
+
+    fn rate_label((num, den): (u32, u32)) -> String {
+        cinefs_core::look::format_fps(num as f64 / den as f64)
+    }
+
+    /// Sets the high-frame-rate rule and applies it to every mounted clip straight away.
+    unsafe fn apply_conform_rule(hwnd: *mut c_void, idx: u8) {
+        let rate = conform_rate(idx);
+        cinefs_core::look::set_conform_rule(rate);
+        let mut changed = 0usize;
+        if let Ok(mut guard) = APP_STATE.lock() {
+            if let Some(st) = guard.as_mut() {
+                let mut stale = Vec::new();
+                for m in &st.mounts {
+                    for c_idx in m.vfs.refresh_conform() {
+                        changed += 1;
+                        if st.resolve_imported.contains(&(m.id, c_idx)) {
+                            stale.push((m.id, c_idx));
+                        }
+                    }
+                }
+                st.resolve_stale.extend(stale);
+            }
+        }
+        persist_settings();
+        let msg = match rate {
+            Some(r) => format!(
+                "High frame rate clips (48 fps and up) now play and import at {} fps as slow motion; their audio is hidden.",
+                rate_label(r)
+            ),
+            None => String::from("High frame rate clips play at their recorded frame rate."),
+        };
+        let msg = if changed > 0 { format!("{msg} {changed} mounted clip(s) updated.") } else { msg };
+        set_status(hwnd, msg, false);
+        InvalidateRect(hwnd, ptr::null(), 0);
+    }
 
     /// Short label for the footer Override button (the menu uses [`stretch_mode_label`]).
     fn stretch_mode_short(m: u8) -> &'static str {
@@ -542,6 +595,80 @@ mod win_gui {
         }
         drop(guard);
         thumbs::repaint_main_window();
+    }
+
+    /// Clip `c_idx`'s playback frame rate changed (its DNG FrameRate differs now): flag it if it
+    /// was already sent to Resolve. Its preview is unchanged.
+    pub(super) fn clip_fps_changed(vfs: &Arc<cinefs_core::vfs::CineFs>, c_idx: usize) {
+        let Ok(mut guard) = APP_STATE.lock() else { return };
+        let Some(st) = guard.as_mut() else { return };
+        let Some(mount_id) = st.mounts.iter().find(|m| Arc::ptr_eq(&m.vfs, vfs)).map(|m| m.id) else {
+            return;
+        };
+        if st.resolve_imported.contains(&(mount_id, c_idx)) {
+            st.resolve_stale.insert((mount_id, c_idx));
+        }
+        drop(guard);
+        thumbs::repaint_main_window();
+    }
+
+    /// Playback-rate menu for clip `c_idx` at `pt` (screen coordinates; `upward` opens above it).
+    /// Applies the pick; returns `true` when the clip's rate changed.
+    unsafe fn show_fps_popup(
+        hwnd: *mut c_void,
+        vfs: &Arc<cinefs_core::vfs::CineFs>,
+        c_idx: usize,
+        pt: Point,
+        upward: bool,
+    ) -> bool {
+        use cinefs_core::look::{FpsChoice, PLAYBACK_RATES};
+        const MF_GRAYED: u32 = 0x0000_0001;
+        let Some(clip) = vfs.clips.get(c_idx) else { return false };
+        let look = clip.look();
+        let capture = clip.clip.fps_f64();
+        let conform = clip.conform();
+        let menu = CreatePopupMenu();
+        if menu.is_null() {
+            return false;
+        }
+        let add = |id: usize, label: &str, checked: bool| {
+            let lw = wstr(label);
+            AppendMenuW(menu, if checked { MF_STRING | MF_CHECKED } else { MF_STRING }, id, lw.as_ptr());
+        };
+        let auto = match conform {
+            Some(r) if look.playback_fps == FpsChoice::Auto => format!("Auto ({} by HFR rule)", rate_label(r)),
+            _ => String::from("Auto"),
+        };
+        add(1, &auto, look.playback_fps == FpsChoice::Auto);
+        add(
+            2,
+            &format!("Native ({})", cinefs_core::look::format_fps(capture)),
+            look.playback_fps == FpsChoice::Native,
+        );
+        AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
+        for (i, &r) in PLAYBACK_RATES.iter().enumerate() {
+            add(10 + i, &format!("{} fps", rate_label(r)), look.playback_fps == FpsChoice::Rate(r.0, r.1));
+        }
+        AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
+        let note = wstr("Written to the DNG as FrameRate. Sound is off while conformed.");
+        AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, note.as_ptr());
+        let flags = TPM_LEFTALIGN | TPM_RETURNCMD | if upward { TPM_BOTTOMALIGN } else { TPM_TOPALIGN };
+        let cmd = TrackPopupMenu(menu, flags, pt.x, pt.y, 0, hwnd, ptr::null()) as usize;
+        DestroyMenu(menu);
+        let choice = match cmd {
+            1 => FpsChoice::Auto,
+            2 => FpsChoice::Native,
+            c if (10..10 + PLAYBACK_RATES.len()).contains(&c) => {
+                let (n, d) = PLAYBACK_RATES[c - 10];
+                FpsChoice::Rate(n, d)
+            }
+            _ => return false,
+        };
+        let changed = clip.set_look(cinefs_core::look::ClipLook { playback_fps: choice, ..look });
+        if changed {
+            clip_fps_changed(vfs, c_idx);
+        }
+        changed
     }
 
     const ID_MODE_AUTO: usize = 300;
@@ -1285,6 +1412,10 @@ mod win_gui {
         BadPixelsMenu,
         StripesMenu,
         StretchOverrideMenu,
+        /// Footer high-frame-rate rule (applies to mounted clips straight away).
+        ConformMenu,
+        /// FPS cell of a clip row: opens its playback-rate menu.
+        ClipFps(usize, usize),
         /// Footer "About" button: author, project link and the WinFsp notice.
         About,
         // Setup Wizard mode actions
@@ -2660,7 +2791,7 @@ mod win_gui {
     /// Table column rectangles (left, right) laid out from the right edge:
     /// `[mode, audio, stretch, frames, fps, bit, resolution]`.
     fn table_cols(right: i32, dpi: i32) -> [(i32, i32); 7] {
-        let widths = [116, 44, 76, 58, 54, 36, 96];
+        let widths = [116, 44, 76, 58, 92, 36, 96];
         let gap = scale_dpi(10, dpi);
         let mut x = right;
         let mut out = [(0, 0); 7];
@@ -3929,11 +4060,22 @@ mod win_gui {
                             clip_y: None,
                         });
 
-                        // AUDIO
+                        // Live frame rates (the playback rate can change while mounted).
+                        let (capture_fps, conform) = st.mounts[m_idx]
+                            .vfs
+                            .clips
+                            .get(c_idx)
+                            .map_or((clip.fps, None), |c| (c.clip.fps_f64(), c.conform()));
+
+                        // AUDIO (hidden while the clip is conformed to another frame rate)
                         text_cmds.push(cell(
-                            String::from(if clip.has_audio { "WAV" } else { "–" }),
+                            String::from(match (clip.has_audio, conform.is_some()) {
+                                (true, false) => "WAV",
+                                (true, true) => "Off",
+                                _ => "–",
+                            }),
                             cols[1],
-                            if clip.has_audio { COL_TEXT_SECONDARY } else { COL_TEXT_MUTED },
+                            if clip.has_audio && conform.is_none() { COL_TEXT_SECONDARY } else { COL_TEXT_MUTED },
                             DT_CENTER,
                         ));
 
@@ -3967,7 +4109,48 @@ mod win_gui {
                         }
 
                         text_cmds.push(cell(clip.frame_count.to_string(), cols[3], COL_TEXT_SECONDARY, DT_RIGHT));
-                        text_cmds.push(cell(format!("{:.2}", clip.fps), cols[4], COL_TEXT_SECONDARY, DT_RIGHT));
+                        // FPS (clickable: playback-rate menu; amber pill while conformed)
+                        {
+                            let action = HitAction::ClipFps(m_idx, c_idx);
+                            let hover = st.hovered_action.as_ref() == Some(&action);
+                            let capture = cinefs_core::look::format_fps(capture_fps);
+                            let rc = Rect { left: cols[4].0, top: p_y, right: cols[4].1, bottom: p_y + p_h };
+                            if let Some(r) = conform {
+                                canvas.draw_rounded_rect(
+                                    rc.left,
+                                    rc.top,
+                                    rc.right - rc.left,
+                                    p_h,
+                                    scale_dpi(4, dpi) as f32,
+                                    COL_AMBER_BG,
+                                    255,
+                                    Some((if hover { COL_ACCENT } else { COL_AMBER_BORDER }, 1.0)),
+                                );
+                                text_cmds.push(TextDrawCmd {
+                                    text: format!("{capture} → {}", rate_label(r)),
+                                    rect: rc,
+                                    color: COL_AMBER_TEXT,
+                                    font_kind: FontKind::BadgeSmall,
+                                    flags: DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                                    clip_y: None,
+                                });
+                            } else {
+                                if hover {
+                                    canvas.draw_rounded_rect(
+                                        rc.left,
+                                        rc.top,
+                                        rc.right - rc.left,
+                                        p_h,
+                                        scale_dpi(4, dpi) as f32,
+                                        COL_BTN_SEC_HOVER,
+                                        255,
+                                        None,
+                                    );
+                                }
+                                text_cmds.push(cell(capture, cols[4], COL_TEXT_SECONDARY, DT_RIGHT));
+                            }
+                            st.hit_boxes.push(HitBox { rect: rc, action });
+                        }
                         text_cmds.push(cell(clip.bits_per_pixel.to_string(), cols[5], COL_TEXT_SECONDARY, DT_RIGHT));
                         text_cmds.push(cell(
                             format!("{}×{}", clip.width, clip.height),
@@ -4079,13 +4262,15 @@ mod win_gui {
             let bp = cinefs_core::bad_pixels::bad_pixel_mode();
             let st_mode = cinefs_core::stripes::stripe_mode();
             let mode = STRETCH_MODE.load(std::sync::atomic::Ordering::Relaxed);
-            let buttons: [(&str, String, i32, HitAction); 6] = [
+            let conform = conform_rate(conform_rule_index()).map_or_else(|| String::from("Off"), |r| format!("{} fps", rate_label(r)));
+            let buttons: [(&str, String, i32, HitAction); 7] = [
                 ("STRETCH", if bake { "Baked into DNG" } else { "Metadata only" }.into(), 132, HitAction::StretchMethodMenu),
                 ("OVERRIDE", stretch_mode_short(mode).into(), 114, HitAction::StretchOverrideMenu),
                 ("FOCUS", focus.label().into(), 74, HitAction::FocusPixelsMenu),
                 ("DUAL ISO", diso.label().into(), 74, HitAction::DualIsoMenu),
                 ("HOT PX", bp.label().into(), 74, HitAction::BadPixelsMenu),
                 ("STRIPES", st_mode.label().into(), 78, HitAction::StripesMenu),
+                ("HFR → SLOW-MO", conform, 96, HitAction::ConformMenu),
             ];
             let mut x = pad_x;
             for (heading, value, bw, action) in buttons {
@@ -4405,7 +4590,24 @@ mod win_gui {
                     show_clip_settings_popup(hwnd, m_idx, c_idx, rc);
                 }
             }
-            HitAction::StretchMethodMenu | HitAction::FocusPixelsMenu | HitAction::DualIsoMenu | HitAction::BadPixelsMenu | HitAction::StripesMenu | HitAction::StretchOverrideMenu => {
+            HitAction::ClipFps(m_idx, c_idx) => {
+                let target = {
+                    let Ok(guard) = APP_STATE.lock() else {
+                        return;
+                    };
+                    guard.as_ref().and_then(|st| {
+                        let rc = st.hit_boxes.iter().find(|hb| hb.action == action).map(|hb| hb.rect)?;
+                        Some((rc, st.mounts.get(m_idx)?.vfs.clone()))
+                    })
+                };
+                if let Some((rc, vfs)) = target {
+                    let mut pt = Point { x: rc.left, y: rc.bottom + 2 };
+                    ClientToScreen(hwnd, &mut pt);
+                    show_fps_popup(hwnd, &vfs, c_idx, pt, false);
+                    InvalidateRect(hwnd, ptr::null(), 0);
+                }
+            }
+            HitAction::StretchMethodMenu | HitAction::FocusPixelsMenu | HitAction::DualIsoMenu | HitAction::BadPixelsMenu | HitAction::StripesMenu | HitAction::StretchOverrideMenu | HitAction::ConformMenu => {
                 let rect = {
                     let Ok(guard) = APP_STATE.lock() else {
                         return;
@@ -4512,6 +4714,20 @@ mod win_gui {
                                 ),
                             ],
                         );
+                    }
+                    HitAction::ConformMenu => {
+                        let cur = conform_rule_index();
+                        let labels: Vec<String> = std::iter::once(String::from("Off (play at the recorded rate)"))
+                            .chain(cinefs_core::look::PLAYBACK_RATES.iter().map(|&r| {
+                                format!("{} fps (clips recorded at 48 fps and up)", rate_label(r))
+                            }))
+                            .collect();
+                        let items: Vec<(usize, &str, bool)> = labels
+                            .iter()
+                            .enumerate()
+                            .map(|(i, l)| (ID_CONFORM_BASE + i, l.as_str(), i == cur as usize))
+                            .collect();
+                        show_choice_popup(hwnd, rc, &items);
                     }
                     _ => {
                         let cur = STRETCH_MODE.load(std::sync::atomic::Ordering::Relaxed);
@@ -4943,6 +5159,9 @@ mod win_gui {
                     ID_STRIPES_AUTO => apply_stripes(hwnd, cinefs_core::stripes::StripeMode::Auto),
                     ID_STRIPES_FORCE => apply_stripes(hwnd, cinefs_core::stripes::StripeMode::Force),
                     ID_STRIPES_OFF => apply_stripes(hwnd, cinefs_core::stripes::StripeMode::Off),
+                    _ if (ID_CONFORM_BASE..=ID_CONFORM_BASE + cinefs_core::look::PLAYBACK_RATES.len()).contains(&id) => {
+                        apply_conform_rule(hwnd, (id - ID_CONFORM_BASE) as u8)
+                    }
                     _ if (ID_OVERRIDE_BASE..ID_OVERRIDE_BASE + 5).contains(&id) => {
                         apply_stretch_mode(hwnd, (id - ID_OVERRIDE_BASE) as u8)
                     }

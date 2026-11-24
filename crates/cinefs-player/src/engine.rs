@@ -47,6 +47,11 @@ struct Clock {
     base_instant: Instant,
     /// Position (in frames) at `base_instant`.
     base_pos: f64,
+    /// Playback rate (frames per second of wall / audio time).
+    fps: f64,
+    /// The audio output drives the clock (off while the clip plays at a conformed rate, whose
+    /// picture no longer lines up with the sound).
+    audio_on: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -72,6 +77,7 @@ pub struct Engine {
 impl Engine {
     /// `threads` decoder threads, `window` frames decoded ahead of the playhead.
     pub fn new(provider: Arc<dyn FrameProvider>, threads: usize, window: usize) -> Self {
+        let fps = provider.fps().max(1.0);
         let shared = Arc::new(Shared {
             state: Mutex::new(State { ready: HashMap::new(), inflight: HashSet::new(), failed: HashSet::new(), wanted: Vec::new() }),
             cv: Condvar::new(),
@@ -92,7 +98,14 @@ impl Engine {
             provider,
             shared,
             workers,
-            clock: Mutex::new(Clock { playing: false, looping: true, base_instant: Instant::now(), base_pos: 0.0 }),
+            clock: Mutex::new(Clock {
+                playing: false,
+                looping: true,
+                base_instant: Instant::now(),
+                base_pos: 0.0,
+                fps,
+                audio_on: true,
+            }),
             window: window.max(2),
             shown: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
@@ -110,14 +123,11 @@ impl Engine {
         self.audio.is_some()
     }
 
-    fn loop_secs(&self, looping: bool) -> Option<f64> {
-        looping.then(|| self.frame_count() as f64 / self.fps())
-    }
-
     /// (Re)starts the audio run at the clock's current base position.
     fn start_audio(&self, c: &Clock) {
-        if let Some(a) = &self.audio {
-            a.start(c.base_pos / self.fps(), self.loop_secs(c.looping));
+        if let Some(a) = self.audio.as_ref().filter(|_| c.audio_on) {
+            let loop_secs = c.looping.then(|| self.frame_count() as f64 / c.fps);
+            a.start(c.base_pos / c.fps, loop_secs);
         }
     }
 
@@ -140,8 +150,33 @@ impl Engine {
         self.provider.frame_count()
     }
 
+    /// Current playback rate.
     pub fn fps(&self) -> f64 {
-        self.provider.fps().max(1.0)
+        self.clock.lock().unwrap().fps
+    }
+
+    /// Changes the playback rate without moving the playhead. `audio` = false silences the sound
+    /// and runs on the wall clock (for a conformed rate).
+    pub fn set_rate(&self, fps: f64, audio: bool) {
+        let mut c = self.clock.lock().unwrap();
+        let fps = fps.max(1.0);
+        if c.fps == fps && c.audio_on == audio {
+            return;
+        }
+        self.rebase(&mut c);
+        if c.playing && c.audio_on {
+            self.stop_audio();
+        }
+        c.fps = fps;
+        c.audio_on = audio;
+        if c.playing {
+            self.start_audio(&c);
+        }
+    }
+
+    /// `true` when the sound is playing along (an output is open and the rate is not conformed).
+    pub fn audio_active(&self) -> bool {
+        self.audio.is_some() && self.clock.lock().unwrap().audio_on
     }
 
     pub fn is_playing(&self) -> bool {
@@ -174,9 +209,10 @@ impl Engine {
             let secs = self
                 .audio
                 .as_ref()
+                .filter(|_| c.audio_on)
                 .and_then(|a| a.elapsed())
                 .unwrap_or_else(|| c.base_instant.elapsed().as_secs_f64());
-            pos += secs * self.fps();
+            pos += secs * c.fps;
         }
         if c.looping {
             pos.rem_euclid(n)
@@ -437,6 +473,31 @@ mod tests {
         e.set_looping(false);
         let log = audio.log.lock().unwrap().clone();
         assert_eq!(log, vec!["start 0.00 Some(1.0)", "start 0.50 Some(1.0)", "start 0.60 None"]);
+    }
+
+    #[test]
+    fn conformed_rate_keeps_the_playhead_and_drops_the_audio_clock() {
+        let audio = Arc::new(FakeAudio::default());
+        let mut e = Engine::new(Arc::new(Fake { n: 1000, delay_ms: 0 }), 2, 6);
+        e.set_audio(audio.clone());
+        e.seek(100.0);
+        e.play();
+        *audio.elapsed.lock().unwrap() = Some(0.5); // 50 frames at 100 fps
+        e.set_rate(40.0, false);
+        let at = e.position();
+        assert!((at - 150.0).abs() < 1.0, "{at}");
+        assert!(!e.audio_active() && e.fps() == 40.0);
+        // The (stopped) audio clock no longer moves the picture: the wall clock does, at 40 fps.
+        *audio.elapsed.lock().unwrap() = Some(9.0);
+        std::thread::sleep(Duration::from_millis(100));
+        let moved = e.position() - at;
+        assert!((2.0..8.0).contains(&moved), "{moved}");
+        e.set_rate(100.0, true);
+        assert!(e.audio_active());
+        let log = audio.log.lock().unwrap().clone();
+        assert_eq!(log.first().map(String::as_str), Some("start 1.00 Some(10.0)"));
+        assert_eq!(log[1], "stop");
+        assert!(log[2].starts_with("start 1.5"), "{log:?}");
     }
 
     #[test]

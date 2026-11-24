@@ -262,10 +262,36 @@ final class ActiveMountItem: Identifiable, ObservableObject {
     @Published var cachePrefetched: UInt64 = 0
     @Published var cacheBytes: Int = 0
 
+    /// Live frame rates per clip (capture / playback / per-clip choice).
+    @Published var fps: [Int: CineFsClipFps] = [:]
+
     init(handle: OpaquePointer, summary: MountSummaryPayload) {
         self.handle = handle
         self.summary = summary
         self.clips = summary.clips
+        refreshFps()
+    }
+
+    /// Re-reads every clip's frame rates. Clips whose playback rate changed are flagged as
+    /// changed since their Resolve import (their DNG FrameRate differs now).
+    func refreshFps() {
+        for i in clips.indices {
+            var f = CineFsClipFps()
+            guard cinefs_clip_fps_get(handle, i, &f) != 0 else { continue }
+            if let old = fps[i], abs(old.playback - f.playback) > 0.0005 {
+                clipRevisions[i, default: 0] += 1
+            }
+            if fps[i].map({ $0.playback != f.playback || $0.choice != f.choice || $0.num != f.num || $0.den != f.den }) ?? true {
+                fps[i] = f
+            }
+        }
+    }
+
+    /// Sets clip `index`'s playback rate from a `PlaybackRate` menu tag.
+    func setPlaybackRate(index: Int, tag: Int) {
+        let (choice, num, den) = PlaybackRate.choice(for: tag)
+        _ = cinefs_clip_fps_set(handle, index, choice, num, den)
+        refreshFps()
     }
 
     // Thumbnails: rendered on demand off the main thread. The lock + closed flag guarantee the C
@@ -503,6 +529,9 @@ final class PlayerController: ObservableObject {
     @Published var looping = true
     @Published var error: String?
     @Published var hasAudio = false
+    /// The clip has sound (it may still be off while the clip is conformed).
+    @Published var sourceHasAudio = false
+    @Published var clipFps = CineFsClipFps()
 
     private static let volumeKey = "com.ozcancelik.cinefs.playerVolume"
     private static let mutedKey = "com.ozcancelik.cinefs.playerMuted"
@@ -602,6 +631,7 @@ final class PlayerController: ObservableObject {
         loadLook()
         if startFrame > 0 { cinefs_player_seek(player, Double(startFrame)) }
         hasAudio = cinefs_player_has_audio(player) != 0
+        sourceHasAudio = clipIndex < item.clips.count && item.clips[clipIndex].hasAudio
         applyVolume()
         cinefs_player_play(player)
         let t = Timer(timeInterval: 1.0 / 120.0, repeats: true) { [weak self] _ in
@@ -636,6 +666,20 @@ final class PlayerController: ObservableObject {
         fps = f
         playing = isPlaying != 0
         dropped = drops
+        let audio = cinefs_player_has_audio(p) != 0
+        if audio != hasAudio { hasAudio = audio }
+        if let item {
+            var r = CineFsClipFps()
+            if cinefs_clip_fps_get(item.handle, clipIndex, &r) != 0,
+               r.playback != clipFps.playback || r.choice != clipFps.choice || r.num != clipFps.num || r.capture != clipFps.capture {
+                clipFps = r
+            }
+        }
+    }
+
+    func setPlaybackRate(tag: Int) {
+        item?.setPlaybackRate(index: clipIndex, tag: tag)
+        refreshState()
     }
 
     func toggle() { if let p = player { cinefs_player_toggle(p); refreshState() } }
@@ -718,9 +762,7 @@ struct PlayerScreen: View {
                 Text(verbatim: "\(c.timecode(c.position))  \(Int(c.position.rounded()) + 1)/\(c.frameCount)")
                     .font(.system(size: 12, design: .monospaced))
                     .foregroundStyle(.secondary)
-                Text(String(format: "%.2f fps", c.fps))
-                    .font(.system(size: 12, design: .monospaced))
-                    .foregroundStyle(.secondary)
+                FrameRateChip(fps: c.clipFps) { c.setPlaybackRate(tag: $0) }
                 if c.dropped > 0 {
                     Text(verbatim: "dropped \(c.dropped)")
                         .font(.system(size: 12, design: .monospaced))
@@ -738,6 +780,11 @@ struct PlayerScreen: View {
                         .frame(width: 70)
                         .disabled(c.muted)
                         .help("Volume")
+                } else if c.sourceHasAudio && PlaybackRate.isConformed(c.clipFps) {
+                    Image(systemName: "speaker.slash")
+                        .frame(width: 18)
+                        .foregroundStyle(.tertiary)
+                        .help("Sound is off while the clip plays at a conformed frame rate")
                 }
                 Toggle(isOn: Binding(get: { c.looping }, set: { c.setLoop($0) })) {
                     Image(systemName: "repeat")
@@ -888,6 +935,7 @@ final class MountManager: ObservableObject {
         static let dualIso = "com.ozcancelik.cinefs.dualIso"
         static let badPixels = "com.ozcancelik.cinefs.badPixels"
         static let stripes = "com.ozcancelik.cinefs.stripes"
+        static let conformRule = "com.ozcancelik.cinefs.conformRule"
     }
 
     @Published var selectedMode: UInt32 = 0 { // 0 = Auto, 1 = Passthrough, 2 = NativePacked, 3 = Unpacked16
@@ -966,6 +1014,27 @@ final class MountManager: ObservableObject {
         }
     }
 
+    /// High-frame-rate rule: clips recorded at 48 fps and up play and are delivered at this rate
+    /// (0 = off, 1...n = `PlaybackRate.rates`). Applies to mounted clips straight away.
+    @Published var conformRule: Int = 0 {
+        didSet {
+            Self.applyConformRule(conformRule)
+            UserDefaults.standard.set(conformRule, forKey: Pref.conformRule)
+            for m in mounts where cinefs_mount_refresh_conform(m.handle) > 0 {
+                m.refreshFps()
+            }
+        }
+    }
+
+    private static func applyConformRule(_ rule: Int) {
+        if rule >= 1 && rule <= PlaybackRate.rates.count {
+            let r = PlaybackRate.rates[rule - 1]
+            cinefs_set_conform_rule(r.num, r.den)
+        } else {
+            cinefs_set_conform_rule(0, 0)
+        }
+    }
+
     private var statsTimer: Timer?
 
     private init() {
@@ -998,6 +1067,9 @@ final class MountManager: ObservableObject {
         if let v = d.object(forKey: Pref.stripes) as? Int, (0...2).contains(v) {
             stripesMode = v
         }
+        if let v = d.object(forKey: Pref.conformRule) as? Int, (0...PlaybackRate.rates.count).contains(v) {
+            conformRule = v
+        }
 
         cinefs_set_stretch_bake(stretchBake ? 1 : 0)
         cinefs_set_focus_fix(UInt32(focusFixMode))
@@ -1005,6 +1077,7 @@ final class MountManager: ObservableObject {
         cinefs_set_bad_pixels(UInt32(badPixelsMode))
         cinefs_set_stripes(UInt32(stripesMode))
         Self.applyStretchOverride(stretchOverride)
+        Self.applyConformRule(conformRule)
         resolveAppPath = detectResolveAppPath()
         statsTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
             Task { @MainActor in
@@ -1545,6 +1618,19 @@ struct MainMountWindowView: View {
                     }
                     .help("Canon 8-column ADC vertical stripe correction: Auto removes visible stripes while keeping LJ92 passthrough on clean clips; Force always applies calibrated 16-phase correction. Applies to the next mount.")
 
+                    footerControl("HFR → SLOW-MO", width: 92) {
+                        Picker("High frame rate clips", selection: $manager.conformRule) {
+                            Text("Off").tag(0)
+                            ForEach(Array(PlaybackRate.rates.enumerated()), id: \.offset) { i, r in
+                                Text("\(r.label) fps").tag(i + 1)
+                            }
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.menu)
+                        .controlSize(.small)
+                    }
+                    .help("Clips recorded at 48 fps and up play, and import into Resolve, at this frame rate as slow motion (their DNG FrameRate is rewritten, their audio hidden). A clip's own choice in the player wins. Applies immediately, also to mounted clips.")
+
                     Spacer()
 
                     Text("Applies to next mount")
@@ -1766,7 +1852,7 @@ struct ClipTableView: View {
                 header("Clip", .leading).gridColumnAlignment(.leading)
                 header("Resolution").frame(width: 84)
                 header("Bit").frame(width: 34)
-                header("FPS").frame(width: 46)
+                header("FPS").frame(width: 104)
                 header("Frames").frame(width: 52)
                 header("Stretch").frame(width: 56)
                 header("Audio", .center).frame(width: 40)
@@ -1806,8 +1892,25 @@ struct ClipTableView: View {
                     Text(verbatim: "\(clip.bitsPerPixel)")
                         .frame(width: 34, alignment: .trailing)
                         .help("Black level \(clip.blackLevel) · White level \(clip.whiteLevel) — " + (clip.levelSource == "fallback" ? "file values were invalid, corrected" : "from the MLV file"))
-                    Text(String(format: "%.2f", clip.fps))
-                        .frame(width: 46, alignment: .trailing)
+                    Group {
+                        if let f = item.fps[idx] {
+                            Menu {
+                                PlaybackRateMenuItems(fps: f) { item.setPlaybackRate(index: idx, tag: $0) }
+                            } label: {
+                                FrameRateText(fps: f, plain: .primary).contentShape(Rectangle())
+                            }
+                            .menuStyle(.button)
+                            .buttonStyle(.plain)
+                            .menuIndicator(.hidden)
+                            .fixedSize()
+                            .help(PlaybackRate.isConformed(f)
+                                ? "Recorded at \(PlaybackRate.label(f.capture)) fps, delivered at \(PlaybackRate.label(f.playback)) fps (slow motion in Resolve, audio hidden). Click to change."
+                                : "Recorded at \(PlaybackRate.label(f.capture)) fps. Click to change the playback frame rate.")
+                        } else {
+                            Text(String(format: "%.2f", clip.fps)).foregroundStyle(.secondary)
+                        }
+                    }
+                    .frame(width: 104, alignment: .trailing)
                     Text(verbatim: "\(clip.frameCount)")
                         .frame(width: 52, alignment: .trailing)
 
@@ -1822,7 +1925,10 @@ struct ClipTableView: View {
                     .frame(width: 56, alignment: .trailing)
 
                     Group {
-                        if clip.hasAudio {
+                        if clip.hasAudio && item.fps[idx].map(PlaybackRate.isConformed) == true {
+                            Image(systemName: "waveform.slash").foregroundStyle(.tertiary)
+                                .help("Audio is hidden while the clip is conformed to another frame rate")
+                        } else if clip.hasAudio {
                             Image(systemName: "waveform").foregroundStyle(.secondary)
                         } else {
                             Text("–").foregroundStyle(.tertiary)
@@ -1919,6 +2025,11 @@ struct ClipTableView: View {
                     .disabled(manager.isImportingToResolve)
                     Button("Show in Finder") {
                         manager.revealInFinder(path: clipPath(clip.folderName))
+                    }
+                    if let f = item.fps[idx] {
+                        Menu("Playback Frame Rate") {
+                            PlaybackRateMenuItems(fps: f) { item.setPlaybackRate(index: idx, tag: $0) }
+                        }
                     }
                 }
 

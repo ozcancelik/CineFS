@@ -23,7 +23,7 @@ impl FrameProvider for ClipProvider {
     }
 
     fn fps(&self) -> f64 {
-        self.clip.clip.fps_f64()
+        self.clip.playback_fps()
     }
 
     fn decode(&self, index: usize) -> Result<Vec<u16>, String> {
@@ -102,6 +102,8 @@ pub struct Player {
     clip: Arc<MountedClip>,
     /// Look currently on the GPU; the clip's look is polled each tick and re-applied on change.
     look: cinefs_core::look::ClipLook,
+    /// Conformed rate the engine runs at (polled each tick like the look).
+    conform: Option<(u32, u32)>,
     dirty: bool,
 }
 
@@ -134,7 +136,7 @@ impl Player {
         renderer.set_format(&fmt)?;
 
         let frame_bytes = (fmt.width * fmt.height * 2) as usize;
-        let fps = clip.clip.fps_f64();
+        let fps = clip.playback_fps();
         let (threads, window) = Engine::auto_config(frame_bytes, fps);
         crate::log_info(&format!(
             "player: '{}' {}x{} @ {:.2} fps, {} decode threads, {}-frame read-ahead, GPU {:?}",
@@ -154,12 +156,15 @@ impl Player {
                 None
             }
         };
-        let look = clip.look();
+        let rt = clip.runtime();
+        let (look, conform) = (rt.look, rt.conform);
         let mut engine = Engine::new(Arc::new(ClipProvider::new(clip.clone())), threads, window);
         if let Some(a) = &audio {
             engine.set_audio(a.core.clone());
         }
-        Ok(Self { gpu, surface, config, renderer, engine, audio, clip, look, dirty: true })
+        // A conformed clip plays slowed down (or sped up): its sound would not line up.
+        engine.set_rate(fps, conform.is_none());
+        Ok(Self { gpu, surface, config, renderer, engine, audio, clip, look, conform, dirty: true })
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {
@@ -179,11 +184,15 @@ impl Player {
         if let Some(a) = &mut self.audio {
             a.sync_device();
         }
-        let look = self.clip.look();
-        if look != self.look {
-            self.look = look;
+        let rt = self.clip.runtime();
+        if rt.look != self.look {
+            self.look = rt.look;
             self.renderer.update_color(&format_for_clip(&self.clip));
             self.dirty = true;
+        }
+        if rt.conform != self.conform {
+            self.conform = rt.conform;
+            self.engine.set_rate(self.clip.playback_fps(), rt.conform.is_none());
         }
         if let Some((_, frame)) = self.engine.next_frame() {
             self.renderer.upload(&frame);
@@ -218,8 +227,9 @@ impl Player {
         &self.clip
     }
 
+    /// `true` when sound is playing along (an output is open and the clip is not conformed).
     pub fn has_audio(&self) -> bool {
-        self.audio.is_some()
+        self.audio.is_some() && self.engine.audio_active()
     }
 
     /// Output volume 0..1 (0 = muted; the audio clock keeps running).

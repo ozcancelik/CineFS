@@ -104,6 +104,9 @@ pub struct ClipRuntime {
     pub info_json: Vec<u8>,
     /// Exposure / white balance / highlight recovery set from the player (see [`crate::look`]).
     pub look: crate::look::ClipLook,
+    /// Rate the clip is played and delivered at when it differs from the capture rate
+    /// (from `look.playback_fps` and the global rule). While set, the `.wav` is hidden.
+    pub conform: Option<(u32, u32)>,
     /// Incremented on every live reconfigure to bump virtual file mtime for NFSv3 / WinFsp.
     pub generation: u64,
 }
@@ -121,6 +124,7 @@ impl ClipRuntime {
             dng_template,
             info_json,
             look: self.look,
+            conform: self.conform,
             generation: self.generation,
         }
     }
@@ -212,7 +216,9 @@ impl MountedClip {
         let info_json = build_info_json(&self.clip, &dng_template);
         let mut guard = self.runtime.write().unwrap();
         let look = guard.look;
+        let conform = guard.conform;
         dng_template.set_look(&self.clip, look.dng());
+        dng_template.set_frame_rate(&self.clip, conform);
         let next_gen = guard.generation + 1;
         let next = Arc::new(ClipRuntime {
             options: opts,
@@ -225,6 +231,7 @@ impl MountedClip {
             dng_template,
             info_json,
             look,
+            conform,
             generation: next_gen,
         });
         *guard = Arc::clone(&next);
@@ -247,25 +254,65 @@ impl MountedClip {
         if guard.look == look {
             return false;
         }
-        let dng_changed = guard.look.dng() != look.dng();
+        let look_changed = guard.look.dng() != look.dng();
+        let conform = crate::look::effective_fps(look.playback_fps, self.clip.fps_f64());
+        let fps_changed = conform != guard.conform;
         let mut dng_template = guard.dng_template.clone();
-        if dng_changed {
+        if look_changed {
             dng_template.set_look(&self.clip, look.dng());
+        }
+        if fps_changed {
+            dng_template.set_frame_rate(&self.clip, conform);
         }
         let mut next = guard.clone_with_template(dng_template, guard.info_json.clone());
         next.look = look;
+        next.conform = conform;
+        let dng_changed = look_changed || fps_changed;
         if dng_changed {
             next.generation += 1;
         }
         *guard = Arc::new(next);
         drop(guard);
-        if dng_changed {
+        if look_changed {
             *self.thumbnail.lock().unwrap() = None;
         }
         if let Some(src) = self.clip.chunk_paths.first() {
             crate::look::remember_look(src, look);
         }
         dng_changed
+    }
+
+    /// Re-evaluates the conform after the global rule changed. Returns `true` when the clip's
+    /// playback rate (and so its DNG files) changed.
+    pub fn refresh_conform(&self) -> bool {
+        let mut guard = self.runtime.write().unwrap();
+        let conform = crate::look::effective_fps(guard.look.playback_fps, self.clip.fps_f64());
+        if conform == guard.conform {
+            return false;
+        }
+        let mut dng_template = guard.dng_template.clone();
+        dng_template.set_frame_rate(&self.clip, conform);
+        let mut next = guard.clone_with_template(dng_template, guard.info_json.clone());
+        next.conform = conform;
+        next.generation += 1;
+        *guard = Arc::new(next);
+        true
+    }
+
+    /// The conformed rate as `(num, den)`, `None` when the clip plays at its capture rate.
+    pub fn conform(&self) -> Option<(u32, u32)> {
+        self.runtime.read().unwrap().conform
+    }
+
+    /// Frame rate the clip plays and is delivered at (the conformed rate, else the capture rate).
+    pub fn playback_fps(&self) -> f64 {
+        self.conform().map_or_else(|| self.clip.fps_f64(), |(n, d)| n as f64 / d as f64)
+    }
+
+    /// The `.wav` served next to the frames: hidden while the clip is conformed, because its
+    /// length no longer matches the slowed-down (or sped-up) picture.
+    pub fn visible_wav(&self) -> Option<&VirtualWav> {
+        self.wav.as_ref().filter(|_| self.conform().is_none())
     }
 
     /// As-shot white balance of the clip as (kelvin, tint), when the clip has a colour matrix.
@@ -297,8 +344,10 @@ impl MountedClip {
             .first()
             .and_then(|p| crate::look::stored_look(p))
             .unwrap_or_default();
+        let conform = crate::look::effective_fps(look.playback_fps, clip.fps_f64());
         let mut dng_template = DngTemplate::new(&clip, mode, folder_name.clone());
         dng_template.set_look(&clip, look.dng());
+        dng_template.set_frame_rate(&clip, conform);
         let wav = VirtualWav::new(&clip, &folder_name);
         let info_json = build_info_json(&clip, &dng_template);
         let base_timestamp_secs = clip.rtci.unix_epoch_secs();
@@ -313,6 +362,7 @@ impl MountedClip {
             dng_template,
             info_json,
             look,
+            conform,
             generation: 0,
         });
         Ok(Self {
@@ -615,6 +665,7 @@ impl CineFs {
             let new_info = build_info_json(&mounted.clip, &new_tpl);
             if let Ok(mut rt_guard) = mounted.runtime.write() {
                 new_tpl.set_look(&mounted.clip, rt_guard.look.dng());
+                new_tpl.set_frame_rate(&mounted.clip, rt_guard.conform);
                 let mut rt = (**rt_guard).clone_with_template(new_tpl, new_info);
                 rt.generation = 0;
                 *rt_guard = Arc::new(rt);
@@ -693,6 +744,17 @@ impl CineFs {
         Some(crate::summary::ClipSummary::from_mounted(clip))
     }
 
+    /// Re-applies the global high-frame-rate rule ([`crate::look::set_conform_rule`]) to every
+    /// mounted clip. Returns the indices of the clips whose playback rate changed.
+    pub fn refresh_conform(&self) -> Vec<usize> {
+        self.clips
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.refresh_conform())
+            .map(|(i, _)| i)
+            .collect()
+    }
+
     /// Total virtual size in bytes across all mounted clips and total virtual file count.
     pub fn total_volume_stats(&self) -> (u64, u64) {
         let mut total_bytes = 0u64;
@@ -703,7 +765,7 @@ impl CineFs {
                 total_bytes += rt.dng_template.file_size(&c.clip, i);
                 total_files += 1;
             }
-            if let Some(wav) = &c.wav {
+            if let Some(wav) = c.visible_wav() {
                 total_bytes += wav.file_size();
                 total_files += 1;
             }
@@ -805,8 +867,7 @@ impl CineFs {
             }),
             SUB_WAV => {
                 let wav = clip
-                    .wav
-                    .as_ref()
+                    .visible_wav()
                     .ok_or_else(|| Error::NotFound(String::from("WAV not present")))?;
                 Ok(VfsNodeAttr {
                     node_id,
@@ -884,7 +945,7 @@ impl CineFs {
         if name.eq_ignore_ascii_case("info.json") {
             return self.stat_by_id(Self::encode_node_id(clip_id, SUB_INFO_JSON));
         }
-        if clip.wav.is_some() && name.eq_ignore_ascii_case(&clip.wav_file_name()) {
+        if clip.visible_wav().is_some() && name.eq_ignore_ascii_case(&clip.wav_file_name()) {
             return self.stat_by_id(Self::encode_node_id(clip_id, SUB_WAV));
         }
         if let Some(frame_idx) = parse_frame_index(&clip.folder_name, name) {
@@ -961,7 +1022,7 @@ impl CineFs {
                 self.stat_by_id(Self::encode_node_id(clip_id, SUB_INFO_JSON))?,
             ))),
             idx => {
-                let has_wav = clip.wav.is_some();
+                let has_wav = clip.visible_wav().is_some();
                 if has_wav && idx == 3 {
                     let attr = self.stat_by_id(Self::encode_node_id(clip_id, SUB_WAV))?;
                     return Ok(Some((clip.wav_file_name(), attr)));
@@ -1067,8 +1128,7 @@ impl CineFs {
             }
             SUB_WAV => {
                 let wav = clip
-                    .wav
-                    .as_ref()
+                    .visible_wav()
                     .ok_or_else(|| Error::NotFound(String::from("WAV not present")))?;
                 wav.read_at(&clip.clip, offset, dst)?
             }
@@ -1103,7 +1163,7 @@ impl CineFs {
                     if marker.eq_ignore_ascii_case("info.json") {
                         return 3.max(min_index);
                     }
-                    let has_wav = clip.wav.is_some();
+                    let has_wav = clip.visible_wav().is_some();
                     if has_wav && marker.eq_ignore_ascii_case(&clip.wav_file_name()) {
                         return 4.max(min_index);
                     }
@@ -1151,7 +1211,7 @@ impl CineFs {
         if name.eq_ignore_ascii_case("info.json") {
             return true;
         }
-        if clip.wav.is_some() && name.eq_ignore_ascii_case(&clip.wav_file_name()) {
+        if clip.visible_wav().is_some() && name.eq_ignore_ascii_case(&clip.wav_file_name()) {
             return true;
         }
         if let Some(frame_idx) = parse_frame_index(&clip.folder_name, name) {
@@ -1430,7 +1490,7 @@ impl CineFs {
                 timestamp_unix_secs: clip.frame_timestamp_secs(i),
             });
         }
-        if let Some(wav) = &clip.wav {
+        if let Some(wav) = clip.visible_wav() {
             entries.push(VfsAttr {
                 name: clip.wav_file_name(),
                 kind: EntryKind::File,
@@ -1504,7 +1564,7 @@ impl CineFs {
             });
         }
 
-        if let Some(wav) = &clip.wav {
+        if let Some(wav) = clip.visible_wav() {
             if file_name == clip.wav_file_name() {
                 return Ok(VfsAttr {
                     name: file_name.to_string(),
@@ -1567,7 +1627,7 @@ impl CineFs {
             return Ok(take);
         }
 
-        if let Some(wav) = &clip.wav {
+        if let Some(wav) = clip.visible_wav() {
             if file_name == clip.wav_file_name() {
                 return wav.read_at(&clip.clip, offset, dst);
             }

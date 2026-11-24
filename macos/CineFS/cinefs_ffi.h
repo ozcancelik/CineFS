@@ -104,6 +104,23 @@ uint32_t cinefs_clip_look_get(const CineFsMountHandle* handle, size_t clip_index
 /* Returns 1 when the DNG output changed (refresh the clip in the editing application). */
 uint32_t cinefs_clip_look_set(const CineFsMountHandle* handle, size_t clip_index, const CineFsLook* look);
 
+/* Playback frame rate (conform): the clip plays, and its DNG FrameRate says, this rate; the .wav
+   is hidden while conformed. choice: 0 = Auto (global rule), 1 = Native, 2 = num/den. */
+typedef struct {
+    double capture;  /* recorded rate */
+    double playback; /* rate it plays and is delivered at (= capture when not conformed) */
+    uint32_t choice;
+    uint32_t num;
+    uint32_t den;
+} CineFsClipFps;
+uint32_t cinefs_clip_fps_get(const CineFsMountHandle* handle, size_t clip_index, CineFsClipFps* out);
+/* Returns 1 when the DNG output changed. */
+uint32_t cinefs_clip_fps_set(const CineFsMountHandle* handle, size_t clip_index, uint32_t choice, uint32_t num, uint32_t den);
+/* Global rule: conform clips recorded at >= 47 fps (choice Auto) to num/den; num 0 = off. */
+void cinefs_set_conform_rule(uint32_t num, uint32_t den);
+/* Re-applies the rule to a mount's clips; returns how many changed. */
+uint32_t cinefs_mount_refresh_conform(const CineFsMountHandle* handle);
+
 /* ---- GPU player (wgpu). All calls must be made from the main thread. ---- */
 typedef struct CineFsPlayer CineFsPlayer;
 CineFsPlayer* cinefs_player_create(const CineFsMountHandle* handle, size_t clip_index, void* ns_view, uint32_t width, uint32_t height, char** out_error);

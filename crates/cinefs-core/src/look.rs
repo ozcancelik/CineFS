@@ -6,6 +6,11 @@
 //! (and LJ92 passthrough) stay untouched. Everything else (contrast, highlights, shadows,
 //! saturation, vibrance, clarity, highlight recovery) has no DNG equivalent and is preview-only.
 //!
+//! The look also carries the clip's playback frame rate ([`FpsChoice`]): a high-frame-rate clip
+//! can be conformed to e.g. 24 fps, which slows it down in the player and writes the new rate
+//! into the DNG `FrameRate` tag, so the editing application treats it as slow motion. Unlike the
+//! adjustments, a conform always reaches the DNG (there is no preview-only frame rate).
+//!
 //! Looks are remembered per source clip in a small tab-separated file whose path the app sets
 //! with [`set_store_path`], so they come back when the clip is mounted again.
 
@@ -25,6 +30,24 @@ pub const TINT_MAX: f32 = 150.0;
 pub const ADJUST_MIN: f32 = -100.0;
 pub const ADJUST_MAX: f32 = 100.0;
 
+/// Frame rates offered for conforming (`num / den`).
+pub const PLAYBACK_RATES: [(u32, u32); 5] = [(24000, 1001), (24, 1), (25, 1), (30000, 1001), (30, 1)];
+
+/// Clips recorded at this rate or faster count as high frame rate for the global conform rule.
+pub const HFR_MIN_FPS: f64 = 47.0;
+
+/// Playback frame rate chosen for one clip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FpsChoice {
+    /// Follow the global high-frame-rate rule ([`set_conform_rule`]).
+    #[default]
+    Auto,
+    /// Always the capture frame rate, whatever the rule says.
+    Native,
+    /// Play and deliver the clip at `num / den` fps.
+    Rate(u32, u32),
+}
+
 /// Per-clip look set from the player.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ClipLook {
@@ -43,6 +66,8 @@ pub struct ClipLook {
     pub highlight_recovery: bool,
     /// Also write exposure and white balance into the DNG metadata for the editing application.
     pub apply_to_dng: bool,
+    /// Playback frame rate (player and DNG `FrameRate`); see [`effective_fps`].
+    pub playback_fps: FpsChoice,
 }
 
 impl Default for ClipLook {
@@ -58,6 +83,7 @@ impl Default for ClipLook {
             clarity: 0.0,
             highlight_recovery: false,
             apply_to_dng: false,
+            playback_fps: FpsChoice::Auto,
         }
     }
 }
@@ -88,6 +114,10 @@ impl ClipLook {
             clarity: adj(self.clarity),
             highlight_recovery: self.highlight_recovery,
             apply_to_dng: self.apply_to_dng,
+            playback_fps: match self.playback_fps {
+                FpsChoice::Rate(n, d) if !valid_rate(n, d) => FpsChoice::Auto,
+                c => c,
+            },
         }
     }
 
@@ -103,19 +133,87 @@ impl ClipLook {
         *self == Self::default()
     }
 
-    /// `true` when nothing changes the picture (the output choice does not count).
+    /// `true` when nothing changes the picture (the output choice and frame rate do not count).
     pub fn is_neutral(&self) -> bool {
-        Self { apply_to_dng: false, ..*self } == Self::default()
+        Self { apply_to_dng: false, playback_fps: FpsChoice::Auto, ..*self } == Self::default()
     }
 
-    /// The same look with every adjustment back to neutral, keeping the output choice.
+    /// The same look with every adjustment back to neutral, keeping the output choice and the
+    /// frame rate.
     pub fn reset(&self) -> Self {
-        Self { apply_to_dng: self.apply_to_dng, ..Self::default() }
+        Self { apply_to_dng: self.apply_to_dng, playback_fps: self.playback_fps, ..Self::default() }
     }
 
     /// Linear gain of the exposure offset.
     pub fn exposure_gain(&self) -> f32 {
         2f32.powf(self.exposure_ev)
+    }
+}
+
+// ---- Playback frame rate (conform) ----------------------------------------------------------
+
+fn valid_rate(num: u32, den: u32) -> bool {
+    num > 0 && den > 0 && (1.0..=240.0).contains(&(num as f64 / den as f64))
+}
+
+/// Global rule: conform high-frame-rate clips (>= [`HFR_MIN_FPS`]) whose choice is
+/// [`FpsChoice::Auto`] to this rate. `None` = off.
+static CONFORM_RULE: Mutex<Option<(u32, u32)>> = Mutex::new(None);
+
+/// Sets the global high-frame-rate rule (`None` = off). Mounted clips pick it up with
+/// [`crate::vfs::CineFs::refresh_conform`]; clips mounted later use it straight away.
+pub fn set_conform_rule(rate: Option<(u32, u32)>) {
+    *CONFORM_RULE.lock().unwrap() = rate.filter(|&(n, d)| valid_rate(n, d));
+}
+
+pub fn conform_rule() -> Option<(u32, u32)> {
+    *CONFORM_RULE.lock().unwrap()
+}
+
+/// The rate a clip recorded at `capture` fps is played and delivered at, `None` when it stays
+/// at its capture rate.
+pub fn effective_fps(choice: FpsChoice, capture: f64) -> Option<(u32, u32)> {
+    effective_fps_with(choice, capture, conform_rule())
+}
+
+fn effective_fps_with(choice: FpsChoice, capture: f64, rule: Option<(u32, u32)>) -> Option<(u32, u32)> {
+    let (n, d) = match choice {
+        FpsChoice::Auto => rule.filter(|_| capture >= HFR_MIN_FPS)?,
+        FpsChoice::Native => return None,
+        FpsChoice::Rate(n, d) => (n, d),
+    };
+    let f = n as f64 / d as f64;
+    (valid_rate(n, d) && (f - capture).abs() > 0.001).then_some((n, d))
+}
+
+/// Short display form of a frame rate: "24", "23.976", "29.97", "59.94", "30.1".
+pub fn format_fps(fps: f64) -> String {
+    if (fps - fps.round()).abs() < 0.005 {
+        return format!("{}", fps.round() as i64);
+    }
+    // NTSC-style rates (n * 1000 / 1001) keep three decimals, anything else two.
+    let ntsc = (fps * 1.001 - (fps * 1.001).round()).abs() < 0.002;
+    let s = if ntsc { format!("{fps:.3}") } else { format!("{fps:.2}") };
+    s.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
+fn format_choice(c: FpsChoice) -> String {
+    match c {
+        FpsChoice::Auto => "auto".into(),
+        FpsChoice::Native => "native".into(),
+        FpsChoice::Rate(n, d) => format!("{n}/{d}"),
+    }
+}
+
+fn parse_choice(s: &str) -> FpsChoice {
+    let s = s.trim();
+    if s == "native" {
+        return FpsChoice::Native;
+    }
+    let mut it = s.split('/');
+    match (it.next().and_then(|v| v.parse().ok()), it.next().and_then(|v| v.parse().ok())) {
+        (Some(n), Some(d)) if valid_rate(n, d) => FpsChoice::Rate(n, d),
+        _ => FpsChoice::Auto,
     }
 }
 
@@ -260,6 +358,7 @@ fn parse_line(line: &str) -> Option<(String, ClipLook)> {
         saturation: opt(9),
         vibrance: opt(10),
         clarity: opt(11),
+        playback_fps: f.get(12).map_or(FpsChoice::Auto, |s| parse_choice(s)),
     }
     .sanitized();
     Some((f[0].to_string(), look))
@@ -268,7 +367,7 @@ fn parse_line(line: &str) -> Option<(String, ClipLook)> {
 fn format_line(key: &str, l: &ClipLook) -> String {
     let (k, t) = l.white_balance.unwrap_or((0.0, 0.0));
     format!(
-        "{key}\t{}\t{k}\t{t}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+        "{key}\t{}\t{k}\t{t}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
         l.exposure_ev,
         l.highlight_recovery as u8,
         l.apply_to_dng as u8,
@@ -278,6 +377,7 @@ fn format_line(key: &str, l: &ClipLook) -> String {
         l.saturation,
         l.vibrance,
         l.clarity,
+        format_choice(l.playback_fps),
     )
 }
 
@@ -321,7 +421,7 @@ pub fn remember_look(source: &Path, look: ClipLook) {
     keys.sort();
     let mut out = String::from(
         "# CineFS per-clip looks: path\texposure_ev\tkelvin(0 = as shot)\ttint\thighlight_recovery\tapply_to_dng\t\
-         contrast\thighlights\tshadows\tsaturation\tvibrance\tclarity\n",
+         contrast\thighlights\tshadows\tsaturation\tvibrance\tclarity\tplayback_fps\n",
     );
     for k in keys {
         out.push_str(&format_line(k, &store.looks[k]));
@@ -408,12 +508,48 @@ mod tests {
             clarity: 40.0,
             highlight_recovery: true,
             apply_to_dng: true,
+            playback_fps: FpsChoice::Rate(24000, 1001),
         };
         let line = format_line("/a/b.MLV", &l);
         let (k, back) = parse_line(line.trim_end()).unwrap();
         assert_eq!(k, "/a/b.MLV");
         assert_eq!(back, l);
-        let as_shot = ClipLook { white_balance: None, ..l };
+        let as_shot = ClipLook { white_balance: None, playback_fps: FpsChoice::Native, ..l };
         assert_eq!(parse_line(format_line("x", &as_shot).trim_end()).unwrap().1, as_shot);
+    }
+
+    #[test]
+    fn conform_rule_only_touches_high_frame_rates() {
+        let rule = Some((24, 1));
+        assert_eq!(effective_fps_with(FpsChoice::Auto, 59.94, rule), Some((24, 1)));
+        assert_eq!(effective_fps_with(FpsChoice::Auto, 48.0, rule), Some((24, 1)));
+        assert_eq!(effective_fps_with(FpsChoice::Auto, 25.0, rule), None);
+        assert_eq!(effective_fps_with(FpsChoice::Auto, 30.0, rule), None);
+        assert_eq!(effective_fps_with(FpsChoice::Auto, 59.94, None), None);
+        assert_eq!(effective_fps_with(FpsChoice::Native, 59.94, rule), None);
+        // A per-clip rate wins over the rule, at any capture rate; its own rate is a no-op.
+        assert_eq!(effective_fps_with(FpsChoice::Rate(25, 1), 50.0, rule), Some((25, 1)));
+        assert_eq!(effective_fps_with(FpsChoice::Rate(24, 1), 30.0, None), Some((24, 1)));
+        assert_eq!(effective_fps_with(FpsChoice::Rate(24, 1), 24.0, rule), None);
+        assert_eq!(effective_fps_with(FpsChoice::Rate(0, 1), 60.0, rule), None);
+    }
+
+    #[test]
+    fn frame_rate_is_not_an_adjustment() {
+        let l = ClipLook { playback_fps: FpsChoice::Rate(24, 1), ..Default::default() };
+        assert!(l.is_neutral() && !l.is_default() && l.dng().is_none());
+        assert_eq!(l.reset().playback_fps, FpsChoice::Rate(24, 1));
+    }
+
+    #[test]
+    fn fps_labels() {
+        assert_eq!(format_fps(24.0), "24");
+        assert_eq!(format_fps(24000.0 / 1001.0), "23.976");
+        assert_eq!(format_fps(30000.0 / 1001.0), "29.97");
+        assert_eq!(format_fps(60000.0 / 1001.0), "59.94");
+        assert_eq!(format_fps(30.103), "30.1");
+        assert_eq!(format_fps(22.257), "22.26");
+        assert_eq!(parse_choice("bogus"), FpsChoice::Auto);
+        assert_eq!(parse_choice("0/1"), FpsChoice::Auto);
     }
 }

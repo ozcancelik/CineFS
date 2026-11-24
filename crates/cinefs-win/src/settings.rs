@@ -29,6 +29,8 @@ pub struct Settings {
     pub player_muted: bool,
     /// Player look bar (exposure / white balance) shown.
     pub player_show_look: bool,
+    /// High-frame-rate rule: 0 = off, 1.. = `cinefs_core::look::PLAYBACK_RATES[n - 1]`.
+    pub conform_rule: u8,
 }
 
 impl Default for Settings {
@@ -45,6 +47,7 @@ impl Default for Settings {
             player_volume: 1.0,
             player_muted: false,
             player_show_look: false,
+            conform_rule: 0,
         }
     }
 }
@@ -210,6 +213,13 @@ impl Settings {
                         s.player_show_look = b;
                     }
                 }
+                "conform_rule" => {
+                    if let Ok(n) = v.parse::<u8>() {
+                        if (n as usize) <= cinefs_core::look::PLAYBACK_RATES.len() {
+                            s.conform_rule = n;
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -220,7 +230,7 @@ impl Settings {
         format!(
             "# CineFS preferences (defaults for clips mounted from now on)\n\
              mode={}\nauto_open_explorer={}\nstretch_bake={}\nfocus_fix={}\ndual_iso={}\nbad_pixels={}\nstripes={}\nstretch_mode={}\n\
-             player_volume={:.3}\nplayer_muted={}\nplayer_show_look={}\n",
+             player_volume={:.3}\nplayer_muted={}\nplayer_show_look={}\nconform_rule={}\n",
             mode_key(self.mode),
             self.auto_open_explorer as u8,
             self.stretch_bake as u8,
@@ -232,6 +242,7 @@ impl Settings {
             self.player_volume,
             self.player_muted as u8,
             self.player_show_look as u8,
+            self.conform_rule,
         )
     }
 
@@ -269,17 +280,19 @@ mod tests {
             player_volume: 0.25,
             player_muted: true,
             player_show_look: true,
+            conform_rule: 2,
         };
         assert_eq!(Settings::parse(&s.to_text()), s);
     }
 
     #[test]
     fn missing_and_bad_values_keep_defaults() {
-        let s = Settings::parse("mode=bogus\nstretch_mode=9\nfocus_fix=maybe\nnot a line\nauto_open_explorer=1\n");
+        let s = Settings::parse("mode=bogus\nstretch_mode=9\nfocus_fix=maybe\nnot a line\nauto_open_explorer=1\nconform_rule=77\n");
         let d = Settings::default();
         assert_eq!(s.mode, d.mode);
         assert_eq!(s.stretch_mode, d.stretch_mode);
         assert_eq!(s.focus_fix, d.focus_fix);
+        assert_eq!(s.conform_rule, 0);
         assert!(s.auto_open_explorer);
     }
 

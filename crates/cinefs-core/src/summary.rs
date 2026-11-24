@@ -39,6 +39,8 @@ pub struct ClipSummary {
     pub height: u32,
     pub bits_per_pixel: u32,
     pub fps: f64,
+    /// Conformed playback rate (0.0 = plays at the capture rate `fps`).
+    pub playback_fps: f64,
     pub frame_count: usize,
     pub has_audio: bool,
     pub payload_mode: String,
@@ -107,6 +109,7 @@ impl ClipSummary {
             height: rt.dng_template.out_height,
             bits_per_pixel: c.clip.bits_per_pixel,
             fps: c.clip.fps_f64(),
+            playback_fps: c.conform().map_or(0.0, |(n, d)| n as f64 / d as f64),
             frame_count: c.clip.frames.len(),
             has_audio: c.wav.is_some(),
             payload_mode: desc.to_string(),
@@ -146,7 +149,7 @@ impl ClipSummary {
     pub fn to_json(&self) -> String {
         format!(
             "{{\"folderName\":\"{}\",\"cameraModel\":\"{}\",\"width\":{},\"height\":{},\
-             \"bitsPerPixel\":{},\"fps\":{:.3},\"frameCount\":{},\"hasAudio\":{},\"payloadMode\":\"{}\",\
+             \"bitsPerPixel\":{},\"fps\":{:.3},\"playbackFps\":{:.3},\"frameCount\":{},\"hasAudio\":{},\"payloadMode\":\"{}\",\
              \"stretch\":{:.4},\"stretchAxis\":\"{}\",\"stretchBaked\":{},\"stretchSource\":\"{}\",\
              \"blackLevel\":{},\"whiteLevel\":{},\"levelSource\":\"{}\",\"focusPixels\":{},\"focusSource\":\"{}\",\
              \"dualIsoEv\":{:.2},\"hotPixels\":{},\"deadPixels\":{},\"stripeGainPct\":{:.2},\
@@ -157,6 +160,7 @@ impl ClipSummary {
             self.height,
             self.bits_per_pixel,
             self.fps,
+            self.playback_fps,
             self.frame_count,
             self.has_audio,
             escape_json_str(&self.payload_mode),

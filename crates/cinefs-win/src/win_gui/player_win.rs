@@ -85,6 +85,8 @@ enum Part {
     Volume,
     Loop,
     Look,
+    /// Frame-rate chip: opens the playback-rate menu.
+    Fps,
 }
 
 struct PlayerWin {
@@ -670,7 +672,8 @@ fn look_part_rect(st: &PlayerWin, part: LookPart) -> Option<Rect> {
 
 /// Sets the clip's look; the player shows it on its next tick.
 fn set_look(st: &mut PlayerWin, l: ClipLook) {
-    st.look = l.sanitized();
+    // The frame rate is set from its own menu (here or in the clip list): keep the clip's.
+    st.look = ClipLook { playback_fps: st.player.clip().look().playback_fps, ..l }.sanitized();
     if st.player.clip().set_look(st.look) {
         st.dng_dirty = true;
     }
@@ -1089,6 +1092,19 @@ unsafe fn click(st: &mut PlayerWin, x: i32, y: i32) {
             save_volume(st);
         }
         Some(Part::Look) => toggle_look_bar(st),
+        Some(Part::Fps) => {
+            if let Some(&(_, r)) = st.parts.iter().find(|(p, _)| *p == Part::Fps) {
+                let mut rc = Rect::default();
+                GetClientRect(st.hwnd, &mut rc);
+                let bar_top = rc.bottom - scale_dpi(BAR_H, st.dpi);
+                let chip_top = bar_top + (scale_dpi(BAR_H, st.dpi) - fps_chip_h(st.dpi)) / 2;
+                let mut pt = Point { x: r.left, y: chip_top - 4 };
+                ClientToScreen(st.hwnd, &mut pt);
+                let vfs = st.vfs.clone();
+                show_fps_popup(st.hwnd, &vfs, st.clip_index, pt, true);
+                st.hover = None;
+            }
+        }
         Some(Part::Seek) => {
             st.drag = Some(Drag::Seek);
             SetCapture(st.hwnd);
@@ -1114,6 +1130,11 @@ unsafe fn paint_bar(st: &mut PlayerWin, hdc_win: *mut c_void, client_w: i32, cli
         return;
     }
     let mut parts: Vec<(Part, Rect)> = Vec::new();
+    // Sound plays along unless the clip is conformed to another frame rate.
+    st.has_audio = st.player.has_audio();
+    let source_audio = st.player.clip().wav.is_some();
+    let clip_fps = st.player.clip().clip.fps_f64();
+    let conform = st.player.clip().conform();
     blit_panel(hdc_win, 0, y0, w, bar_h, dpi, |canvas| {
         canvas.clear(COL_FOOTER_BG);
         canvas.fill_rect(0, 0, w, 1, COL_DIVIDER);
@@ -1161,11 +1182,42 @@ unsafe fn paint_bar(st: &mut PlayerWin, hdc_win: *mut c_void, client_w: i32, cli
             let silent = st.muted || st.volume == 0.0;
             let mute_r = button(canvas, &mut texts, &mut parts, Part::Mute, right - btn, if silent { '\u{E74F}' } else { '\u{E767}' }, false);
             right = mute_r.left - scale_dpi(10, dpi);
+        } else if source_audio && conform.is_some() {
+            // Not a button: the sound is off while the clip plays at a conformed rate.
+            let r = Rect { left: right - btn, top: 0, right, bottom: bar_h };
+            texts.push(('\u{E74F}'.to_string(), r, COL_TEXT_MUTED, true, DT_CENTER | DT_VCENTER | DT_SINGLELINE));
+            right = r.left - scale_dpi(10, dpi);
         }
 
-        let info_w = scale_dpi(if dropped > 0 { 300 } else { 220 }, dpi);
+        // Frame-rate chip: "30.1 fps", or "59.94 → 24 fps" in amber while conformed.
+        {
+            let label = match conform {
+                Some((num, den)) => format!("{} → {} fps", look::format_fps(clip_fps), look::format_fps(num as f64 / den as f64)),
+                None => format!("{} fps", look::format_fps(clip_fps)),
+            };
+            let chip_h = fps_chip_h(dpi);
+            let chip_w = scale_dpi(30 + 7 * label.chars().count() as i32, dpi);
+            let top = (bar_h - chip_h) / 2;
+            let r = Rect { left: right - chip_w, top, right, bottom: top + chip_h };
+            let hover = st.hover == Some(Part::Fps);
+            let (bg, bd, fg) = if conform.is_some() {
+                (COL_AMBER_BG, if hover { COL_AMBER_TEXT } else { COL_AMBER_BORDER }, COL_AMBER_TEXT)
+            } else {
+                (if hover { COL_BTN_SEC_HOVER } else { COL_BTN_SEC }, COL_BTN_SEC_BORDER, COL_TEXT_SECONDARY)
+            };
+            canvas.draw_rounded_rect(r.left, r.top, chip_w, chip_h, chip_h as f32 / 2.0, bg, 255, Some((bd, 1.0)));
+            let chevron_w = scale_dpi(18, dpi);
+            let text_r = Rect { left: r.left + scale_dpi(10, dpi), right: r.right - chevron_w, ..r };
+            texts.push((label, text_r, fg, false, DT_CENTER | DT_VCENTER | DT_SINGLELINE));
+            let chev_r = Rect { left: r.right - chevron_w - scale_dpi(4, dpi), right: r.right - scale_dpi(4, dpi), ..r };
+            texts.push(('\u{E70D}'.to_string(), chev_r, COL_TEXT_MUTED, true, DT_CENTER | DT_VCENTER | DT_SINGLELINE));
+            parts.push((Part::Fps, Rect { top: 0, bottom: bar_h, ..r }));
+            right = r.left - scale_dpi(10, dpi);
+        }
+
+        let info_w = scale_dpi(if dropped > 0 { 250 } else { 170 }, dpi);
         let info_r = Rect { left: (right - info_w).max(play_r.right + pad), top: 0, right, bottom: bar_h };
-        let mut info = format!("{}  {}/{}  {:.2} fps", timecode(pos, fps), pos.round() as usize + 1, n, fps);
+        let mut info = format!("{}  {}/{}", timecode(pos, fps), pos.round() as usize + 1, n);
         if dropped > 0 {
             info.push_str(&format!("  dropped {dropped}"));
         }
@@ -1186,6 +1238,11 @@ unsafe fn paint_bar(st: &mut PlayerWin, hdc_win: *mut c_void, client_w: i32, cli
             .collect()
     });
     st.parts = parts;
+}
+
+/// Height of the frame-rate chip on the transport bar.
+fn fps_chip_h(dpi: i32) -> i32 {
+    scale_dpi(24, dpi)
 }
 
 /// Text to draw on the bar: string, rectangle, colour, icon font?, DrawText flags.
