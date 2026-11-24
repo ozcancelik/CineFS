@@ -135,6 +135,8 @@ mod win_gui {
     const DT_LEFT: u32 = 0x0000;
     const DT_CENTER: u32 = 0x0001;
     const DT_RIGHT: u32 = 0x0002;
+    const DT_TOP: u32 = 0x0000;
+    const DT_BOTTOM: u32 = 0x0008;
     const DT_VCENTER: u32 = 0x0004;
     const DT_SINGLELINE: u32 = 0x0020;
     const DT_WORDBREAK: u32 = 0x0010;
@@ -4152,12 +4154,39 @@ mod win_gui {
                             st.hit_boxes.push(HitBox { rect: rc, action });
                         }
                         text_cmds.push(cell(clip.bits_per_pixel.to_string(), cols[5], COL_TEXT_SECONDARY, DT_RIGHT));
-                        text_cmds.push(cell(
-                            format!("{}×{}", clip.width, clip.height),
-                            cols[6],
-                            COL_TEXT_SECONDARY,
-                            DT_RIGHT,
-                        ));
+                        // RESOLUTION (DNG pixels; stretched clips add the other size underneath)
+                        if clip.alt_width > 0 && clip.alt_height > 0 {
+                            let mid = ry + clip_row_h / 2;
+                            text_cmds.push(TextDrawCmd {
+                                text: format!("{}×{}", clip.width, clip.height),
+                                rect: Rect { left: cols[6].0, top: ry, right: cols[6].1, bottom: mid + scale_dpi(3, dpi) },
+                                color: COL_TEXT_SECONDARY,
+                                font_kind: FontKind::Subtitle,
+                                flags: DT_RIGHT | DT_BOTTOM | DT_SINGLELINE,
+                                clip_y: None,
+                            });
+                            let (aw, ah) = (clip.alt_width, clip.alt_height);
+                            text_cmds.push(TextDrawCmd {
+                                text: if clip.alt_is_source { format!("from {aw}×{ah}") } else { format!("→ {aw}×{ah}") },
+                                rect: Rect {
+                                    left: cols[6].0 - scale_dpi(20, dpi),
+                                    top: mid + scale_dpi(4, dpi),
+                                    right: cols[6].1,
+                                    bottom: mid + scale_dpi(20, dpi),
+                                },
+                                color: COL_TEXT_MUTED,
+                                font_kind: FontKind::BadgeSmall,
+                                flags: DT_RIGHT | DT_TOP | DT_SINGLELINE,
+                                clip_y: None,
+                            });
+                        } else {
+                            text_cmds.push(cell(
+                                format!("{}×{}", clip.width, clip.height),
+                                cols[6],
+                                COL_TEXT_SECONDARY,
+                                DT_RIGHT,
+                            ));
+                        }
 
                         // Clip Folder Name (clickable to open clip folder directly in Explorer)
                         let folder_rc = Rect {

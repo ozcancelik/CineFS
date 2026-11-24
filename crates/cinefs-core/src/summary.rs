@@ -35,8 +35,14 @@ pub fn payload_badge(description: &str) -> &'static str {
 pub struct ClipSummary {
     pub folder_name: String,
     pub camera_model: String,
+    /// Size of the DNG pixels (what the editing application decodes).
     pub width: u32,
     pub height: u32,
+    /// For stretched clips only, the other size: the recorded size when the stretch is baked
+    /// into the pixels (`alt_is_source`), else the size the clip is displayed at. `(0, 0)` = none.
+    pub alt_width: u32,
+    pub alt_height: u32,
+    pub alt_is_source: bool,
     pub bits_per_pixel: u32,
     pub fps: f64,
     /// Conformed playback rate (0.0 = plays at the capture rate `fps`).
@@ -102,11 +108,21 @@ impl ClipSummary {
             let f = if (f - f.round()).abs() < 0.01 { f.round() } else { f };
             (f, if r < 1.0 { "horizontal" } else { "vertical" })
         };
+        let baked = rt.dng_template.bake.is_some();
+        let (alt_width, alt_height) = if baked {
+            (c.clip.width, c.clip.height)
+        } else {
+            crate::dng::BakePlan::for_clip(c.clip.width as usize, c.clip.height as usize, r)
+                .map_or((0, 0), |p| (p.out_w as u32, p.out_h as u32))
+        };
         Self {
             folder_name: c.folder_name.clone(),
             camera_model: c.clip.camera_name.clone(),
             width: rt.dng_template.out_width,
             height: rt.dng_template.out_height,
+            alt_width,
+            alt_height,
+            alt_is_source: baked,
             bits_per_pixel: c.clip.bits_per_pixel,
             fps: c.clip.fps_f64(),
             playback_fps: c.conform().map_or(0.0, |(n, d)| n as f64 / d as f64),
@@ -148,7 +164,7 @@ impl ClipSummary {
 
     pub fn to_json(&self) -> String {
         format!(
-            "{{\"folderName\":\"{}\",\"cameraModel\":\"{}\",\"width\":{},\"height\":{},\
+            "{{\"folderName\":\"{}\",\"cameraModel\":\"{}\",\"width\":{},\"height\":{},\"altWidth\":{},\"altHeight\":{},\"altIsSource\":{},\
              \"bitsPerPixel\":{},\"fps\":{:.3},\"playbackFps\":{:.3},\"frameCount\":{},\"hasAudio\":{},\"payloadMode\":\"{}\",\
              \"stretch\":{:.4},\"stretchAxis\":\"{}\",\"stretchBaked\":{},\"stretchSource\":\"{}\",\
              \"blackLevel\":{},\"whiteLevel\":{},\"levelSource\":\"{}\",\"focusPixels\":{},\"focusSource\":\"{}\",\
@@ -158,6 +174,9 @@ impl ClipSummary {
             escape_json_str(&self.camera_model),
             self.width,
             self.height,
+            self.alt_width,
+            self.alt_height,
+            self.alt_is_source,
             self.bits_per_pixel,
             self.fps,
             self.playback_fps,

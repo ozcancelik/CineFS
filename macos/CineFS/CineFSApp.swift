@@ -211,6 +211,10 @@ struct MountedClipInfo: Codable, Identifiable {
     let cameraModel: String
     let width: Int
     let height: Int
+    /// Stretched clips only: the recorded size (stretch baked) or the displayed size (metadata).
+    let altWidth: Int?
+    let altHeight: Int?
+    let altIsSource: Bool?
     let bitsPerPixel: Int
     let fps: Double
     let frameCount: Int
@@ -1887,8 +1891,19 @@ struct ClipTableView: View {
                     .buttonStyle(.plain)
                     .help("\(clip.folderName) — click to show the clip folder in Finder")
 
-                    Text(verbatim: "\(clip.width)×\(clip.height)")
-                        .frame(width: 84, alignment: .trailing)
+                    VStack(alignment: .trailing, spacing: 1) {
+                        Text(verbatim: "\(clip.width)×\(clip.height)")
+                        if let aw = clip.altWidth, let ah = clip.altHeight, aw > 0, ah > 0 {
+                            Text(verbatim: clip.altIsSource == true ? "from \(aw)×\(ah)" : "→ \(aw)×\(ah)")
+                                .font(.system(size: 10))
+                                .foregroundStyle(.tertiary)
+                                .help(clip.altIsSource == true
+                                    ? "Recorded at \(aw)×\(ah); the stretch is baked into the DNG pixels"
+                                    : "DNG pixels are \(clip.width)×\(clip.height); apps that honour DefaultScale show \(aw)×\(ah)")
+                        }
+                    }
+                    .lineLimit(1)
+                    .frame(width: 84, alignment: .trailing)
                     Text(verbatim: "\(clip.bitsPerPixel)")
                         .frame(width: 34, alignment: .trailing)
                         .help("Black level \(clip.blackLevel) · White level \(clip.whiteLevel) — " + (clip.levelSource == "fallback" ? "file values were invalid, corrected" : "from the MLV file"))
