@@ -2,7 +2,7 @@
 
 use crate::audio::AudioOutput;
 use crate::engine::{Engine, FrameProvider, Stats};
-use crate::gpu::{FrameFormat, Gpu, Renderer};
+use crate::gpu::{FrameFormat, Gpu, Grade, Renderer};
 use cinefs_core::vfs::MountedClip;
 use std::sync::Arc;
 
@@ -47,12 +47,18 @@ impl FrameProvider for ClipProvider {
     }
 }
 
-/// GPU frame description for `clip` (levels, CFA, as-shot white balance, camera -> Rec.709).
+/// GPU frame description for `clip` (levels, CFA, white balance, camera -> Rec.709) with the
+/// clip's look (exposure, white balance, highlight recovery) applied for preview.
 pub fn format_for_clip(clip: &MountedClip) -> FrameFormat {
     let c = &clip.clip;
     let rt = clip.runtime();
+    let look = rt.look;
     let meta = c.dynamic_metas.first();
-    let gains = meta.map(|m| [m.wb_gain_r, m.wb_gain_g, m.wb_gain_b]).unwrap_or([1.0; 3]);
+    let as_shot = meta.map(|m| [m.wb_gain_r, m.wb_gain_g, m.wb_gain_b]).unwrap_or([1.0; 3]);
+    let gains = look
+        .white_balance
+        .and_then(|(k, t)| cinefs_core::look::wb_gains(&c.color_matrix1, k, t))
+        .unwrap_or(as_shot);
     let g = gains[1].max(0.001);
     let wb = [gains[0] / g, 1.0, gains[2] / g];
     let cfa = c.cfa_pattern.dng_bytes().map(|v| v as u32);
@@ -71,7 +77,16 @@ pub fn format_for_clip(clip: &MountedClip) -> FrameFormat {
         white,
         wb,
         matrix,
-        exposure: 1.0,
+        exposure: look.exposure_gain(),
+        highlight_recovery: look.highlight_recovery,
+        grade: Grade {
+            contrast: look.contrast / 100.0,
+            highlights: look.highlights / 100.0,
+            shadows: look.shadows / 100.0,
+            saturation: look.saturation / 100.0,
+            vibrance: look.vibrance / 100.0,
+            clarity: look.clarity / 100.0,
+        },
         stretch_y: rt.stretch_y,
     }
 }
@@ -84,6 +99,9 @@ pub struct Player {
     pub engine: Engine,
     /// Declared after `engine` so the engine (which holds the audio clock) is dropped first.
     audio: Option<AudioOutput>,
+    clip: Arc<MountedClip>,
+    /// Look currently on the GPU; the clip's look is polled each tick and re-applied on change.
+    look: cinefs_core::look::ClipLook,
     dirty: bool,
 }
 
@@ -136,11 +154,12 @@ impl Player {
                 None
             }
         };
-        let mut engine = Engine::new(Arc::new(ClipProvider::new(clip)), threads, window);
+        let look = clip.look();
+        let mut engine = Engine::new(Arc::new(ClipProvider::new(clip.clone())), threads, window);
         if let Some(a) = &audio {
             engine.set_audio(a.core.clone());
         }
-        Ok(Self { gpu, surface, config, renderer, engine, audio, dirty: true })
+        Ok(Self { gpu, surface, config, renderer, engine, audio, clip, look, dirty: true })
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {
@@ -159,6 +178,12 @@ impl Player {
     pub fn tick(&mut self) -> bool {
         if let Some(a) = &mut self.audio {
             a.sync_device();
+        }
+        let look = self.clip.look();
+        if look != self.look {
+            self.look = look;
+            self.renderer.update_color(&format_for_clip(&self.clip));
+            self.dirty = true;
         }
         if let Some((_, frame)) = self.engine.next_frame() {
             self.renderer.upload(&frame);
@@ -186,6 +211,11 @@ impl Player {
     /// Forces the next `tick` to draw (after the window was uncovered / restored).
     pub fn redraw(&mut self) {
         self.dirty = true;
+    }
+
+    /// The clip this player shows (its look is set with [`MountedClip::set_look`]).
+    pub fn clip(&self) -> &Arc<MountedClip> {
+        &self.clip
     }
 
     pub fn has_audio(&self) -> bool {

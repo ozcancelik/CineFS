@@ -1,6 +1,6 @@
 // Pass 1: Malvar-He-Cutler 5x5 gradient-corrected debayer + levels + white balance + colour matrix
 // (camera RGB -> linear Rec.709). Writes linear Rgba16Float at sensor resolution.
-// (Pass 2 lives in display.wgsl.)
+// (Pass 2 is reduce.wgsl, pass 3 display.wgsl.)
 
 struct Params {
     size: vec2<u32>,
@@ -9,7 +9,7 @@ struct Params {
     black: f32,
     inv_range: f32,         // 1 / (white - black)
     exposure: f32,          // linear gain (2^stops)
-    _pad: f32,
+    highlight: f32,         // 1 = highlight recovery, 0 = plain neutral clip
     wb: vec4<f32>,          // R,G,B gains (G = 1)
     m0: vec4<f32>,          // colour matrix rows (xyz used)
     m1: vec4<f32>,
@@ -89,7 +89,23 @@ fn fs_debayer(in: VsOut) -> @location(0) vec4<f32> {
         rgb = select(vec3<f32>(vch, c, hch), vec3<f32>(hch, c, vch), cfa_at(x + 1, y) == 0u);
     }
 
-    var cam = max((rgb - vec3<f32>(p.black)) * p.inv_range, vec3<f32>(0.0)) * p.wb.xyz;
+    let raw = max((rgb - vec3<f32>(p.black)) * p.inv_range, vec3<f32>(0.0));
+    var cam = raw * p.wb.xyz;
+    // Each channel saturates at its own WB gain; the lowest of them is where all three are
+    // still valid, i.e. where a clipped highlight turns neutral white instead of magenta.
+    let clip_n = min(p.wb.x, min(p.wb.y, p.wb.z));
+    let neutral = min(cam, vec3<f32>(clip_n));
+    if (p.highlight > 0.5) {
+        // Recovery: where the sensor clipped, keep the brightness the unclipped channels still
+        // carry but with neutral colour; unclipped pixels keep their full (> 1.0) values.
+        let sat = smoothstep(0.92, 1.0, max(raw.x, max(raw.y, raw.z)));
+        let lum_full = (cam.x + cam.y + cam.z) / 3.0;
+        let lum_clip = max((neutral.x + neutral.y + neutral.z) / 3.0, 1e-5);
+        cam = mix(cam, neutral * (lum_full / lum_clip), sat);
+    } else {
+        cam = neutral;
+    }
+    // Values above 1.0 are kept: the display pass rolls them off when highlight recovery is on.
     let out = vec3<f32>(dot(p.m0.xyz, cam), dot(p.m1.xyz, cam), dot(p.m2.xyz, cam)) * p.exposure;
     return vec4<f32>(max(out, vec3<f32>(0.0)), 1.0);
 }

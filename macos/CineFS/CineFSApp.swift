@@ -410,6 +410,18 @@ final class ActiveMountItem: Identifiable, ObservableObject {
         }
     }
 
+    /// A clip's look changed what its DNG files contain: drop its cached previews and bump its
+    /// revision (refreshes the thumbnail and flags the clip as changed since the Resolve import).
+    func lookChangedDNG(index: Int) {
+        thumbLock.lock()
+        thumbCache.removeValue(forKey: index)
+        let lo = index * 1000
+        let hi = lo + 1000
+        scrubCache = scrubCache.filter { $0.key < lo || $0.key >= hi }
+        thumbLock.unlock()
+        clipRevisions[index, default: 0] += 1
+    }
+
     func markResolveImported(folder: String) {
         if let idx = clips.firstIndex(where: { $0.folderName == folder }) {
             resolveImportedRev[folder] = clipRevisions[idx] ?? 0
@@ -507,6 +519,64 @@ final class PlayerController: ObservableObject {
         if let p = player { cinefs_player_set_volume(p, muted ? 0 : Float(volume)) }
     }
 
+    // MARK: Look (player adjustments, see LookPanel.swift)
+
+    private static let showLookKey = "com.ozcancelik.cinefs.playerShowLook"
+    @Published var showLook: Bool = UserDefaults.standard.bool(forKey: PlayerController.showLookKey) {
+        didSet { UserDefaults.standard.set(showLook, forKey: Self.showLookKey) }
+    }
+    let look = LookModel()
+    private var dngRefresh: DispatchWorkItem?
+
+    private func loadLook() {
+        guard let item else { return }
+        var l = CineFsLook()
+        var ak: Float = 0, at: Float = 0
+        guard cinefs_clip_look_get(item.handle, clipIndex, &l, &ak, &at) != 0 else { return }
+        look.batch(notify: false) {
+            look.asShotKelvin = Double(ak)
+            look.asShotTint = Double(at)
+            look.exposure = Double(l.exposure_ev)
+            look.wbAsShot = l.kelvin <= 0
+            look.kelvin = l.kelvin > 0 ? Double(l.kelvin) : (ak > 0 ? Double(ak) : 5600)
+            look.tint = l.kelvin > 0 ? Double(l.tint) : Double(at)
+            look.contrast = Double(l.contrast)
+            look.highlights = Double(l.highlights)
+            look.shadows = Double(l.shadows)
+            look.saturation = Double(l.saturation)
+            look.vibrance = Double(l.vibrance)
+            look.clarity = Double(l.clarity)
+            look.highlightRecovery = l.highlight_recovery != 0
+            look.applyToDNG = l.apply_to_dng != 0
+        }
+        look.onChange = { [weak self] in self?.pushLook() }
+    }
+
+    private func pushLook() {
+        guard let item else { return }
+        let custom = !look.wbAsShot && look.canSetKelvin
+        var l = CineFsLook(
+            exposure_ev: Float(look.exposure),
+            kelvin: custom ? Float(look.kelvin) : 0,
+            tint: Float(look.tint),
+            contrast: Float(look.contrast),
+            highlights: Float(look.highlights),
+            shadows: Float(look.shadows),
+            saturation: Float(look.saturation),
+            vibrance: Float(look.vibrance),
+            clarity: Float(look.clarity),
+            highlight_recovery: look.highlightRecovery ? 1 : 0,
+            apply_to_dng: look.applyToDNG ? 1 : 0)
+        if cinefs_clip_look_set(item.handle, clipIndex, &l) != 0 {
+            // Coalesce slider drags into one thumbnail refresh in the clip list.
+            dngRefresh?.cancel()
+            let idx = clipIndex
+            let work = DispatchWorkItem { [weak item] in item?.lookChangedDNG(index: idx) }
+            dngRefresh = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: work)
+        }
+    }
+
     init(item: ActiveMountItem, clipIndex: Int, title: String, startFrame: Int = 0) {
         self.item = item
         self.clipIndex = clipIndex
@@ -529,6 +599,7 @@ final class PlayerController: ObservableObject {
             return
         }
         cinefs_player_set_loop(player, 1)
+        loadLook()
         if startFrame > 0 { cinefs_player_seek(player, Double(startFrame)) }
         hasAudio = cinefs_player_has_audio(player) != 0
         applyVolume()
@@ -613,6 +684,17 @@ struct PlayerScreen: View {
     @ObservedObject var c: PlayerController
 
     var body: some View {
+        HStack(spacing: 0) {
+            transportAndVideo
+            if c.showLook {
+                Rectangle().fill(Color.black).frame(width: 1)
+                LookPanel(look: c.look)
+            }
+        }
+        .frame(minWidth: 640, minHeight: 400)
+    }
+
+    private var transportAndVideo: some View {
         VStack(spacing: 0) {
             ZStack {
                 Color.black
@@ -662,12 +744,26 @@ struct PlayerScreen: View {
                 }
                 .toggleStyle(.button)
                 .help("Loop (L)")
+                LookToggleButton(isOn: $c.showLook, look: c.look)
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
             .background(.bar)
         }
-        .frame(minWidth: 640, minHeight: 400)
+    }
+}
+
+/// Transport bar button that shows / hides the adjustments panel; amber while the clip has any.
+struct LookToggleButton: View {
+    @Binding var isOn: Bool
+    @ObservedObject var look: LookModel
+    var body: some View {
+        Toggle(isOn: $isOn) {
+            Image(systemName: "slider.horizontal.3")
+                .foregroundStyle(look.isNeutral ? Color.primary : Color(red: 0.96, green: 0.62, blue: 0.04))
+        }
+        .toggleStyle(.button)
+        .help("Adjustments")
     }
 }
 
@@ -689,6 +785,7 @@ final class PlayerWindows: NSObject, NSWindowDelegate {
             styleMask: [.titled, .closable, .resizable, .miniaturizable],
             backing: .buffered, defer: false)
         win.title = title
+        win.appearance = NSAppearance(named: .darkAqua) // neutral dark surround for judging the picture
         win.isReleasedWhenClosed = false
         win.contentView = NSHostingView(rootView: PlayerScreen(c: controller))
         win.delegate = self
@@ -873,6 +970,11 @@ final class MountManager: ObservableObject {
 
     private init() {
         "CineFS".withCString { cinefs_log_init($0) }
+        // Per-clip looks (player exposure / white balance) are remembered across launches.
+        if let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
+            let file = dir.appendingPathComponent("CineFS", isDirectory: true).appendingPathComponent("looks.tsv")
+            file.path.withCString { cinefs_set_look_store($0) }
+        }
 
         // Restore the saved preferences (property observers do not run inside init, so the core
         // is configured explicitly below).

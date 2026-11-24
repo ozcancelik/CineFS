@@ -528,6 +528,22 @@ mod win_gui {
         });
     }
 
+    /// A player changed what clip `c_idx`'s DNG files contain (its look was applied to the DNG):
+    /// refresh its preview in the clip list and flag it if it was already sent to Resolve.
+    pub(super) fn clip_look_dng_changed(vfs: &Arc<cinefs_core::vfs::CineFs>, c_idx: usize) {
+        let Ok(mut guard) = APP_STATE.lock() else { return };
+        let Some(st) = guard.as_mut() else { return };
+        let Some(mount_id) = st.mounts.iter().find(|m| Arc::ptr_eq(&m.vfs, vfs)).map(|m| m.id) else {
+            return;
+        };
+        thumbs::invalidate_clip((mount_id, c_idx));
+        if st.resolve_imported.contains(&(mount_id, c_idx)) {
+            st.resolve_stale.insert((mount_id, c_idx));
+        }
+        drop(guard);
+        thumbs::repaint_main_window();
+    }
+
     const ID_MODE_AUTO: usize = 300;
     const ID_MODE_PASSTHROUGH: usize = 301;
     const ID_MODE_NATIVE: usize = 302;
@@ -5028,6 +5044,8 @@ mod win_gui {
             }
 
             enable_high_dpi();
+            // Per-clip looks (player exposure / white balance) are remembered across launches.
+            cinefs_core::look::set_store_path(data_dir().join("looks.tsv"));
 
             let h_inst = GetModuleHandleW(ptr::null());
             let class_name = wstr("CineFSStudioWindowClass");

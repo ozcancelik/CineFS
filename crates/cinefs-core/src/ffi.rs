@@ -435,3 +435,107 @@ pub unsafe extern "C" fn cinefs_reconfigure_clip(
     };
     CString::new(summary.to_json()).map(|s| s.into_raw()).unwrap_or(ptr::null_mut())
 }
+
+/// Sets the file that remembers per-clip looks across launches (call once, before mounting).
+#[no_mangle]
+pub unsafe extern "C" fn cinefs_set_look_store(path: *const c_char) {
+    if path.is_null() {
+        return;
+    }
+    if let Ok(p) = CStr::from_ptr(path).to_str() {
+        crate::look::set_store_path(p);
+    }
+}
+
+/// A clip's look across the C ABI (`kelvin` 0 = as-shot white balance; the adjustments run
+/// -100 .. 100 with 0 = neutral).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct CineFsLook {
+    pub exposure_ev: f32,
+    pub kelvin: f32,
+    pub tint: f32,
+    pub contrast: f32,
+    pub highlights: f32,
+    pub shadows: f32,
+    pub saturation: f32,
+    pub vibrance: f32,
+    pub clarity: f32,
+    pub highlight_recovery: u32,
+    pub apply_to_dng: u32,
+}
+
+impl From<crate::look::ClipLook> for CineFsLook {
+    fn from(l: crate::look::ClipLook) -> Self {
+        let (kelvin, tint) = l.white_balance.unwrap_or((0.0, 0.0));
+        Self {
+            exposure_ev: l.exposure_ev,
+            kelvin,
+            tint,
+            contrast: l.contrast,
+            highlights: l.highlights,
+            shadows: l.shadows,
+            saturation: l.saturation,
+            vibrance: l.vibrance,
+            clarity: l.clarity,
+            highlight_recovery: l.highlight_recovery as u32,
+            apply_to_dng: l.apply_to_dng as u32,
+        }
+    }
+}
+
+impl From<CineFsLook> for crate::look::ClipLook {
+    fn from(c: CineFsLook) -> Self {
+        Self {
+            exposure_ev: c.exposure_ev,
+            white_balance: (c.kelvin > 0.0).then_some((c.kelvin, c.tint)),
+            contrast: c.contrast,
+            highlights: c.highlights,
+            shadows: c.shadows,
+            saturation: c.saturation,
+            vibrance: c.vibrance,
+            clarity: c.clarity,
+            highlight_recovery: c.highlight_recovery != 0,
+            apply_to_dng: c.apply_to_dng != 0,
+        }
+    }
+}
+
+/// Reads clip `clip_index`'s look into `out`. `as_shot_kelvin` / `as_shot_tint` (either may be
+/// `NULL`) receive the as-shot white balance, 0 when the clip has no colour matrix.
+/// Returns 1 on success.
+#[no_mangle]
+pub unsafe extern "C" fn cinefs_clip_look_get(
+    handle: *const CineFsMountHandle,
+    clip_index: usize,
+    out: *mut CineFsLook,
+    out_as_shot_kelvin: *mut f32,
+    out_as_shot_tint: *mut f32,
+) -> u32 {
+    let Some(h) = handle.as_ref() else { return 0 };
+    let Some(clip) = h.vfs.clips.get(clip_index) else { return 0 };
+    let Some(out) = out.as_mut() else { return 0 };
+    *out = clip.look().into();
+    let (ak, at) = clip.as_shot_kelvin_tint().unwrap_or((0.0, 0.0));
+    if !out_as_shot_kelvin.is_null() {
+        *out_as_shot_kelvin = ak;
+    }
+    if !out_as_shot_tint.is_null() {
+        *out_as_shot_tint = at;
+    }
+    1
+}
+
+/// Sets clip `clip_index`'s look (the player picks it up on its next tick). Returns 1 when the
+/// DNG output changed (refresh the clip in the editing application), 0 otherwise.
+#[no_mangle]
+pub unsafe extern "C" fn cinefs_clip_look_set(
+    handle: *const CineFsMountHandle,
+    clip_index: usize,
+    look: *const CineFsLook,
+) -> u32 {
+    let Some(h) = handle.as_ref() else { return 0 };
+    let Some(clip) = h.vfs.clips.get(clip_index) else { return 0 };
+    let Some(look) = look.as_ref() else { return 0 };
+    clip.set_look((*look).into()) as u32
+}

@@ -102,6 +102,8 @@ pub struct ClipRuntime {
     pub stripes: Option<Arc<StripeFix>>,
     pub dng_template: DngTemplate,
     pub info_json: Vec<u8>,
+    /// Exposure / white balance / highlight recovery set from the player (see [`crate::look`]).
+    pub look: crate::look::ClipLook,
     /// Incremented on every live reconfigure to bump virtual file mtime for NFSv3 / WinFsp.
     pub generation: u64,
 }
@@ -118,6 +120,7 @@ impl ClipRuntime {
             stripes: self.stripes.clone(),
             dng_template,
             info_json,
+            look: self.look,
             generation: self.generation,
         }
     }
@@ -195,7 +198,7 @@ impl MountedClip {
             dual_iso.as_deref(),
         )
         .map(Arc::new);
-        let dng_template = DngTemplate::new_with_processing(
+        let mut dng_template = DngTemplate::new_with_processing(
             &self.clip,
             self.requested_mode,
             self.folder_name.clone(),
@@ -208,6 +211,8 @@ impl MountedClip {
         );
         let info_json = build_info_json(&self.clip, &dng_template);
         let mut guard = self.runtime.write().unwrap();
+        let look = guard.look;
+        dng_template.set_look(&self.clip, look.dng());
         let next_gen = guard.generation + 1;
         let next = Arc::new(ClipRuntime {
             options: opts,
@@ -219,12 +224,54 @@ impl MountedClip {
             stripes,
             dng_template,
             info_json,
+            look,
             generation: next_gen,
         });
         *guard = Arc::clone(&next);
         drop(guard);
         *self.thumbnail.lock().unwrap() = None;
         next
+    }
+
+    /// The clip's current look.
+    pub fn look(&self) -> crate::look::ClipLook {
+        self.runtime.read().unwrap().look
+    }
+
+    /// Sets the clip's look (and remembers it for this source clip). Returns `true` when the DNG
+    /// output changed (only then are file timestamps bumped, so a preview-only change never makes
+    /// the editing application re-read the clip).
+    pub fn set_look(&self, look: crate::look::ClipLook) -> bool {
+        let look = look.sanitized();
+        let mut guard = self.runtime.write().unwrap();
+        if guard.look == look {
+            return false;
+        }
+        let dng_changed = guard.look.dng() != look.dng();
+        let mut dng_template = guard.dng_template.clone();
+        if dng_changed {
+            dng_template.set_look(&self.clip, look.dng());
+        }
+        let mut next = guard.clone_with_template(dng_template, guard.info_json.clone());
+        next.look = look;
+        if dng_changed {
+            next.generation += 1;
+        }
+        *guard = Arc::new(next);
+        drop(guard);
+        if dng_changed {
+            *self.thumbnail.lock().unwrap() = None;
+        }
+        if let Some(src) = self.clip.chunk_paths.first() {
+            crate::look::remember_look(src, look);
+        }
+        dng_changed
+    }
+
+    /// As-shot white balance of the clip as (kelvin, tint), when the clip has a colour matrix.
+    pub fn as_shot_kelvin_tint(&self) -> Option<(f32, f32)> {
+        let m = self.clip.dynamic_metas.first()?;
+        crate::look::estimate_kelvin_tint(&self.clip.color_matrix1, [m.wb_gain_r, m.wb_gain_g, m.wb_gain_b])
     }
 
     pub fn open(path: impl AsRef<Path>, clip_id: usize, mode: DngPayloadMode) -> Result<Self> {
@@ -245,7 +292,13 @@ impl MountedClip {
             clip.rtci.date_ymd_string(),
             clip_number
         );
-        let dng_template = DngTemplate::new(&clip, mode, folder_name.clone());
+        let look = clip
+            .chunk_paths
+            .first()
+            .and_then(|p| crate::look::stored_look(p))
+            .unwrap_or_default();
+        let mut dng_template = DngTemplate::new(&clip, mode, folder_name.clone());
+        dng_template.set_look(&clip, look.dng());
         let wav = VirtualWav::new(&clip, &folder_name);
         let info_json = build_info_json(&clip, &dng_template);
         let base_timestamp_secs = clip.rtci.unix_epoch_secs();
@@ -259,6 +312,7 @@ impl MountedClip {
             stripes: clip.stripes.clone(),
             dng_template,
             info_json,
+            look,
             generation: 0,
         });
         Ok(Self {
@@ -557,9 +611,10 @@ impl CineFs {
                 mounted.clip.rtci.date_ymd_string(),
                 clip_number
             );
-            let new_tpl = DngTemplate::new(&mounted.clip, mode, mounted.folder_name.clone());
+            let mut new_tpl = DngTemplate::new(&mounted.clip, mode, mounted.folder_name.clone());
             let new_info = build_info_json(&mounted.clip, &new_tpl);
             if let Ok(mut rt_guard) = mounted.runtime.write() {
+                new_tpl.set_look(&mounted.clip, rt_guard.look.dng());
                 let mut rt = (**rt_guard).clone_with_template(new_tpl, new_info);
                 rt.generation = 0;
                 *rt_guard = Arc::new(rt);

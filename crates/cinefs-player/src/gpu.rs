@@ -1,7 +1,20 @@
 //! wgpu renderer: uploads a Bayer mosaic (`R16Uint`), debayers + colour-converts on the GPU into a
-//! linear `Rgba16Float` image, then displays it aspect-fitted with the Rec.709 transfer curve.
+//! linear `Rgba16Float` image, then displays it aspect-fitted with the preview adjustments
+//! ([`Grade`]) and the Rec.709 transfer curve. Clarity adds a pass that box-averages the linear
+//! image into a small texture used as the local average.
 
 use bytemuck::{Pod, Zeroable};
+
+/// Preview-only adjustments applied in the display pass, each -1 .. 1 (0 = neutral).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Grade {
+    pub contrast: f32,
+    pub highlights: f32,
+    pub shadows: f32,
+    pub saturation: f32,
+    pub vibrance: f32,
+    pub clarity: f32,
+}
 
 /// Everything the GPU needs to know about the frames of one clip.
 #[derive(Clone, Debug)]
@@ -18,6 +31,9 @@ pub struct FrameFormat {
     pub matrix: [f32; 9],
     /// Linear exposure gain applied after the colour matrix.
     pub exposure: f32,
+    /// Rebuild clipped highlights from the unclipped channels and roll them off softly.
+    pub highlight_recovery: bool,
+    pub grade: Grade,
     /// Pixel height / width ratio (anamorphic stretch); 1.0 = square pixels.
     pub stretch_y: f64,
 }
@@ -31,11 +47,40 @@ struct Params {
     black: f32,
     inv_range: f32,
     exposure: f32,
-    _pad: f32,
+    highlight: f32,
     wb: [f32; 4],
     m0: [f32; 4],
     m1: [f32; 4],
     m2: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct GradeParams {
+    contrast: f32,
+    highlights: f32,
+    shadows: f32,
+    saturation: f32,
+    vibrance: f32,
+    clarity: f32,
+    shoulder: f32,
+    _pad: f32,
+    blur_texel: [f32; 2],
+    _pad2: [f32; 2],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct ReduceParams {
+    src_size: [f32; 2],
+    block: f32,
+    _pad: f32,
+}
+
+/// Source pixels per texel of the clarity local-average image (larger for big frames so the
+/// effect covers a similar share of the picture).
+fn reduce_block(width: u32) -> u32 {
+    if width >= 2500 { 16 } else { 8 }
 }
 
 pub struct Gpu {
@@ -79,7 +124,10 @@ struct Resources {
     fmt: FrameFormat,
     bayer: wgpu::Texture,
     lin_view: wgpu::TextureView,
+    small_view: wgpu::TextureView,
+    small_size: (u32, u32),
     debayer_bg: wgpu::BindGroup,
+    reduce_bg: wgpu::BindGroup,
     display_bg: wgpu::BindGroup,
 }
 
@@ -88,10 +136,14 @@ pub struct Renderer {
     queue: wgpu::Queue,
     debayer_pipe: wgpu::RenderPipeline,
     debayer_bgl: wgpu::BindGroupLayout,
+    reduce_pipe: wgpu::RenderPipeline,
+    reduce_bgl: wgpu::BindGroupLayout,
     display_pipe: wgpu::RenderPipeline,
     display_bgl: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     params: wgpu::Buffer,
+    grade_params: wgpu::Buffer,
+    reduce_params: wgpu::Buffer,
     res: Option<Resources>,
 }
 
@@ -126,31 +178,48 @@ impl Renderer {
                 },
             ],
         });
+        let tex_entry = |binding: u32| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        };
+        let sampler_entry = wgpu::BindGroupLayoutEntry {
+            binding: 1,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+            count: None,
+        };
+        let uniform_entry = |binding: u32| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        };
+        let reduce_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("reduce-bgl"),
+            entries: &[tex_entry(0), sampler_entry, uniform_entry(2)],
+        });
         let display_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("display-bgl"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-            ],
+            entries: &[tex_entry(0), sampler_entry, uniform_entry(2), tex_entry(3)],
         });
 
         let debayer_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("debayer"),
             source: wgpu::ShaderSource::Wgsl(include_str!("debayer.wgsl").into()),
+        });
+        let reduce_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("reduce"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("reduce.wgsl").into()),
         });
         let display_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("display"),
@@ -194,6 +263,7 @@ impl Renderer {
             })
         };
         let debayer_pipe = make_pipe("debayer", &debayer_mod, &debayer_bgl, "fs_debayer", wgpu::TextureFormat::Rgba16Float);
+        let reduce_pipe = make_pipe("reduce", &reduce_mod, &reduce_bgl, "fs_reduce", wgpu::TextureFormat::Rgba16Float);
         let display_pipe = make_pipe("display", &display_mod, &display_bgl, "fs_display", target_format);
 
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -201,14 +271,33 @@ impl Renderer {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        let params = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("params"),
-            size: std::mem::size_of::<Params>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let uniform = |label: &str, size: usize| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: size as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        };
+        let params = uniform("params", std::mem::size_of::<Params>());
+        let grade_params = uniform("grade", std::mem::size_of::<GradeParams>());
+        let reduce_params = uniform("reduce", std::mem::size_of::<ReduceParams>());
 
-        Self { device, queue, debayer_pipe, debayer_bgl, display_pipe, display_bgl, sampler, params, res: None }
+        Self {
+            device,
+            queue,
+            debayer_pipe,
+            debayer_bgl,
+            reduce_pipe,
+            reduce_bgl,
+            display_pipe,
+            display_bgl,
+            sampler,
+            params,
+            grade_params,
+            reduce_params,
+            res: None,
+        }
     }
 
     pub fn max_texture_dimension(&self) -> u32 {
@@ -242,8 +331,21 @@ impl Renderer {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         });
+        let block = reduce_block(fmt.width);
+        let small_size = (fmt.width.div_ceil(block).max(1), fmt.height.div_ceil(block).max(1));
+        let small = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("local-average"),
+            size: wgpu::Extent3d { width: small_size.0, height: small_size.1, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba16Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
         let bayer_view = bayer.create_view(&Default::default());
         let lin_view = lin.create_view(&Default::default());
+        let small_view = small.create_view(&Default::default());
         let debayer_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("debayer-bg"),
             layout: &self.debayer_bgl,
@@ -252,15 +354,52 @@ impl Renderer {
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&bayer_view) },
             ],
         });
+        let reduce_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("reduce-bg"),
+            layout: &self.reduce_bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&lin_view) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+                wgpu::BindGroupEntry { binding: 2, resource: self.reduce_params.as_entire_binding() },
+            ],
+        });
         let display_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("display-bg"),
             layout: &self.display_bgl,
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&lin_view) },
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+                wgpu::BindGroupEntry { binding: 2, resource: self.grade_params.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&small_view) },
             ],
         });
+        let rp = ReduceParams { src_size: [fmt.width as f32, fmt.height as f32], block: block as f32, _pad: 0.0 };
+        self.queue.write_buffer(&self.reduce_params, 0, bytemuck::bytes_of(&rp));
 
+        self.res = Some(Resources {
+            fmt: fmt.clone(),
+            bayer,
+            lin_view,
+            small_view,
+            small_size,
+            debayer_bg,
+            reduce_bg,
+            display_bg,
+        });
+        self.write_params(fmt);
+        Ok(())
+    }
+
+    /// Updates colour settings (white balance, matrix, exposure, highlight recovery) without
+    /// reallocating textures. Size, CFA and levels must match the current format.
+    pub fn update_color(&mut self, fmt: &FrameFormat) {
+        if let Some(r) = &mut self.res {
+            r.fmt = fmt.clone();
+        }
+        self.write_params(fmt);
+    }
+
+    fn write_params(&self, fmt: &FrameFormat) {
         let m = &fmt.matrix;
         let p = Params {
             size: [fmt.width, fmt.height],
@@ -269,15 +408,29 @@ impl Renderer {
             black: fmt.black,
             inv_range: 1.0 / (fmt.white - fmt.black).max(1.0),
             exposure: fmt.exposure,
-            _pad: 0.0,
+            highlight: if fmt.highlight_recovery { 1.0 } else { 0.0 },
             wb: [fmt.wb[0], fmt.wb[1], fmt.wb[2], 0.0],
             m0: [m[0], m[1], m[2], 0.0],
             m1: [m[3], m[4], m[5], 0.0],
             m2: [m[6], m[7], m[8], 0.0],
         };
         self.queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&p));
-        self.res = Some(Resources { fmt: fmt.clone(), bayer, lin_view, debayer_bg, display_bg });
-        Ok(())
+
+        let small = self.res.as_ref().map_or((1, 1), |r| r.small_size);
+        let gr = &fmt.grade;
+        let gp = GradeParams {
+            contrast: gr.contrast,
+            highlights: gr.highlights,
+            shadows: gr.shadows,
+            saturation: gr.saturation,
+            vibrance: gr.vibrance,
+            clarity: gr.clarity,
+            shoulder: if fmt.highlight_recovery { 1.0 } else { 0.0 },
+            _pad: 0.0,
+            blur_texel: [1.0 / small.0 as f32, 1.0 / small.1 as f32],
+            _pad2: [0.0; 2],
+        };
+        self.queue.write_buffer(&self.grade_params, 0, bytemuck::bytes_of(&gp));
     }
 
     /// Uploads one Bayer frame (`width * height` samples).
@@ -330,6 +483,24 @@ impl Renderer {
             });
             pass.set_pipeline(&self.debayer_pipe);
             pass.set_bind_group(0, &r.debayer_bg, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        if r.fmt.grade.clarity != 0.0 {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("reduce"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &r.small_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.reduce_pipe);
+            pass.set_bind_group(0, &r.reduce_bg, &[]);
             pass.draw(0..3, 0..1);
         }
         {
@@ -445,6 +616,8 @@ mod tests {
             wb: [1.0, 1.0, 1.0],
             matrix: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
             exposure: 1.0,
+            highlight_recovery: false,
+            grade: Grade::default(),
             stretch_y: 1.0,
         };
         let mut r = Renderer::new(&gpu, wgpu::TextureFormat::Rgba8Unorm);
@@ -465,6 +638,97 @@ mod tests {
         assert!(worst < 0.02, "worst channel error {worst}");
     }
 
+    /// A fully clipped sensor area with strong WB gains and negative exposure must render
+    /// neutral grey (not magenta); highlight recovery must keep it neutral and below white.
+    #[test]
+    fn clipped_highlights_stay_neutral() {
+        let Ok(gpu) = Gpu::new(None) else { return };
+        let (w, h) = (16u32, 16u32);
+        let mosaic = vec![4095u16; (w * h) as usize];
+        for recovery in [false, true] {
+            let fmt = FrameFormat {
+                width: w,
+                height: h,
+                cfa: [0, 1, 1, 2],
+                black: 0.0,
+                white: 4095.0,
+                wb: [2.0, 1.0, 1.6],
+                matrix: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+                exposure: 0.5,
+                highlight_recovery: recovery,
+                grade: Grade::default(),
+                stretch_y: 1.0,
+            };
+            let mut r = Renderer::new(&gpu, wgpu::TextureFormat::Rgba8Unorm);
+            r.set_format(&fmt).unwrap();
+            r.upload(&mosaic);
+            let out = r.render_to_rgba8(w, h);
+            let i = ((8 * w + 8) * 4) as usize;
+            let (cr, cg, cb) = (out[i] as i32, out[i + 1] as i32, out[i + 2] as i32);
+            assert!((cr - cg).abs() <= 2 && (cb - cg).abs() <= 2, "recovery={recovery}: {cr} {cg} {cb}");
+            assert!(cg < 250, "recovery={recovery}: clipped to white ({cg})");
+        }
+    }
+
+    /// Renders a flat colour (linear, already white-balanced) through the full chain.
+    fn render_flat(gpu: &Gpu, rgb: [f32; 3], grade: Grade) -> [i32; 3] {
+        let (w, h) = (32u32, 32u32);
+        let white = 4095.0f32;
+        let cfa = [0u32, 1, 1, 2];
+        let mut mosaic = vec![0u16; (w * h) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let c = cfa[((y & 1) * 2 + (x & 1)) as usize] as usize;
+                mosaic[(y * w + x) as usize] = (rgb[c] * white).round() as u16;
+            }
+        }
+        let fmt = FrameFormat {
+            width: w,
+            height: h,
+            cfa,
+            black: 0.0,
+            white,
+            wb: [1.0; 3],
+            matrix: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+            exposure: 1.0,
+            highlight_recovery: false,
+            grade,
+            stretch_y: 1.0,
+        };
+        let mut r = Renderer::new(gpu, wgpu::TextureFormat::Rgba8Unorm);
+        r.set_format(&fmt).unwrap();
+        r.upload(&mosaic);
+        let out = r.render_to_rgba8(w, h);
+        let i = ((16 * w + 16) * 4) as usize;
+        [out[i] as i32, out[i + 1] as i32, out[i + 2] as i32]
+    }
+
+    #[test]
+    fn grade_adjustments_behave() {
+        let Ok(gpu) = Gpu::new(None) else { return };
+        let colour = [0.30, 0.15, 0.08];
+        let base = render_flat(&gpu, colour, Grade::default());
+        // Saturation -100: grey.
+        let grey = render_flat(&gpu, colour, Grade { saturation: -1.0, ..Default::default() });
+        assert!((grey[0] - grey[1]).abs() <= 1 && (grey[2] - grey[1]).abs() <= 1, "{grey:?}");
+        // Contrast pivots on middle grey: an 18% grey stays put, a brighter tone gets brighter.
+        let mid = [0.18; 3];
+        let mid_c = render_flat(&gpu, mid, Grade { contrast: 1.0, ..Default::default() });
+        let mid_0 = render_flat(&gpu, mid, Grade::default());
+        assert!((mid_c[1] - mid_0[1]).abs() <= 2, "{mid_c:?} vs {mid_0:?}");
+        let hi = [0.5; 3];
+        assert!(render_flat(&gpu, hi, Grade { contrast: 1.0, ..Default::default() })[1] > render_flat(&gpu, hi, Grade::default())[1]);
+        // Shadows lift dark tones; highlights pull bright ones down.
+        let dark = [0.02; 3];
+        assert!(render_flat(&gpu, dark, Grade { shadows: 1.0, ..Default::default() })[1] > render_flat(&gpu, dark, Grade::default())[1]);
+        assert!(render_flat(&gpu, hi, Grade { highlights: -1.0, ..Default::default() })[1] < render_flat(&gpu, hi, Grade::default())[1]);
+        // Clarity on a flat field changes nothing (no local contrast to boost), but runs the extra pass.
+        let clar = render_flat(&gpu, colour, Grade { clarity: 1.0, ..Default::default() });
+        for c in 0..3 {
+            assert!((clar[c] - base[c]).abs() <= 2, "{clar:?} vs {base:?}");
+        }
+    }
+
     #[test]
     fn viewport_letterboxes_with_stretch() {
         let Ok(gpu) = Gpu::new(None) else { return };
@@ -478,6 +742,8 @@ mod tests {
             wb: [1.0; 3],
             matrix: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
             exposure: 1.0,
+            highlight_recovery: false,
+            grade: Grade::default(),
             stretch_y: 3.0,
         };
         r.set_format(&fmt).unwrap();

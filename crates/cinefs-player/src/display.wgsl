@@ -1,8 +1,23 @@
-// Pass 2: sample the linear image (bilinear, aspect-fitted viewport) and apply the Rec.709 OETF.
+// Pass 3: sample the linear image (bilinear, aspect-fitted viewport), apply the preview-only
+// adjustments (clarity, shadows / highlights, contrast, saturation / vibrance), an optional soft
+// highlight roll-off, and the Rec.709 OETF. All adjustments are neutral at 0.
 
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
     @location(0) uv: vec2<f32>,
+}
+
+struct Grade {
+    contrast: f32,     // -1 .. 1 (each of these: 0 = neutral)
+    highlights: f32,
+    shadows: f32,
+    saturation: f32,
+    vibrance: f32,
+    clarity: f32,
+    shoulder: f32,     // 1 = soft roll-off of values above ~0.8 (with highlight recovery)
+    _pad: f32,
+    blur_texel: vec2<f32>, // texel size of the local-average image used by clarity
+    _pad2: vec2<f32>,
 }
 
 @vertex
@@ -16,6 +31,8 @@ fn vs(@builtin(vertex_index) i: u32) -> VsOut {
 
 @group(0) @binding(0) var lin_tex: texture_2d<f32>;
 @group(0) @binding(1) var lin_samp: sampler;
+@group(0) @binding(2) var<uniform> g: Grade;
+@group(0) @binding(3) var blur_tex: texture_2d<f32>;
 
 fn oetf709(v: f32) -> f32 {
     let c = clamp(v, 0.0, 1.0);
@@ -23,8 +40,56 @@ fn oetf709(v: f32) -> f32 {
     return 1.099 * pow(c, 0.45) - 0.099;
 }
 
+fn luma(c: vec3<f32>) -> f32 {
+    return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
+}
+
+// Linear up to the knee, then compresses everything above into 1.0.
+fn shoulder(x: f32) -> f32 {
+    let k = 0.8;
+    if (x <= k) { return x; }
+    return k + (1.0 - k) * (1.0 - exp(-(x - k) / (1.0 - k)));
+}
+
 @fragment
 fn fs_display(in: VsOut) -> @location(0) vec4<f32> {
-    let c = textureSample(lin_tex, lin_samp, in.uv).rgb;
+    var c = textureSampleLevel(lin_tex, lin_samp, in.uv, 0.0).rgb;
+    let y0 = max(luma(c), 1e-6);
+    let e = log2(y0 / 0.18);   // stops from middle grey
+    var stops = 0.0;
+
+    if (g.clarity != 0.0) {
+        // Local contrast: distance (in stops) from a soft local average, strongest in midtones.
+        var b = vec3<f32>(0.0);
+        for (var dy = -1; dy <= 1; dy++) {
+            for (var dx = -1; dx <= 1; dx++) {
+                let w = f32((2 - abs(dx)) * (2 - abs(dy)));
+                let o = vec2<f32>(f32(dx), f32(dy)) * g.blur_texel;
+                b += textureSampleLevel(blur_tex, lin_samp, in.uv + o, 0.0).rgb * w;
+            }
+        }
+        let yb = max(luma(b / 16.0), 1e-6);
+        let d = clamp(log2(y0 / yb), -2.0, 2.0);
+        stops += g.clarity * 0.8 * d * exp(-e * e / 18.0);
+    }
+
+    // Shadows lift / lower the tones below middle grey, highlights the ones above it.
+    stops += g.shadows * 1.5 * (1.0 - smoothstep(-5.0, 0.0, e));
+    stops += g.highlights * 1.5 * smoothstep(-1.0, 2.5, e);
+    // Contrast pivots around middle grey in log space.
+    stops += (e + stops) * g.contrast * 0.6;
+    c = c * exp2(stops);
+
+    // Saturation scales all colour; vibrance mostly the less saturated colours.
+    let y = luma(c);
+    let mx = max(c.r, max(c.g, c.b));
+    let mn = min(c.r, min(c.g, c.b));
+    let s = select(0.0, (mx - mn) / mx, mx > 1e-6);
+    let k = max(1.0 + g.saturation + g.vibrance * (1.0 - s), 0.0);
+    c = max(vec3<f32>(y) + (c - vec3<f32>(y)) * k, vec3<f32>(0.0));
+
+    if (g.shoulder > 0.5) {
+        c = vec3<f32>(shoulder(c.r), shoulder(c.g), shoulder(c.b));
+    }
     return vec4<f32>(oetf709(c.r), oetf709(c.g), oetf709(c.b), 1.0);
 }

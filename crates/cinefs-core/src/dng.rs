@@ -131,6 +131,9 @@ pub struct DngTemplate {
     as_shot_neutral_offset: usize,
     exposure_time_offset: usize,
     iso_offset: usize,
+    baseline_exposure_offset: usize,
+    /// `AsShotNeutral` written for every frame when a look overrides the white balance.
+    wb_override: Option<[u8; 24]>,
 }
 
 #[derive(Clone)]
@@ -457,6 +460,7 @@ impl DngTemplate {
         let mut strip_byte_counts_offset = 0usize;
         let mut timecode_offset = 0usize;
         let mut as_shot_neutral_offset = 0usize;
+        let mut baseline_exposure_offset = 0usize;
 
         // Write IFD0
         header_bytes.extend_from_slice(&(ifd0.len() as u16).to_le_bytes());
@@ -473,6 +477,7 @@ impl DngTemplate {
             match e.tag {
                 279 => strip_byte_counts_offset = value_pos,
                 50728 => as_shot_neutral_offset = value_pos,
+                50730 => baseline_exposure_offset = value_pos,
                 51043 => timecode_offset = value_pos,
                 _ => {}
             }
@@ -546,7 +551,28 @@ impl DngTemplate {
             as_shot_neutral_offset,
             exposure_time_offset,
             iso_offset,
+            baseline_exposure_offset,
+            wb_override: None,
         }
+    }
+
+    /// Writes a look's metadata into the template: `BaselineExposure` and, when the look
+    /// overrides the white balance, an `AsShotNeutral` used for every frame. `None` restores the
+    /// clip's own values. Header-only: the pixel payload (and LJ92 passthrough) is unchanged.
+    pub fn set_look(&mut self, clip: &MlvClip, look: Option<crate::look::DngLook>) {
+        let ev = look.map_or(0.0, |l| l.exposure_ev);
+        let ev_bytes = encode_srational((ev as f64 * 100.0).round() as i32, 100);
+        self.header_bytes[self.baseline_exposure_offset..self.baseline_exposure_offset + 8].copy_from_slice(&ev_bytes);
+
+        let gains = look
+            .and_then(|l| l.white_balance)
+            .and_then(|(k, t)| crate::look::wb_gains(&clip.color_matrix1, k, t));
+        self.wb_override = gains.map(|g| encode_as_shot_neutral(g[0], g[1], g[2]));
+        let neutral = self.wb_override.unwrap_or_else(|| {
+            let m = &clip.dynamic_metas[0];
+            encode_as_shot_neutral(m.wb_gain_r, m.wb_gain_g, m.wb_gain_b)
+        });
+        self.header_bytes[self.as_shot_neutral_offset..self.as_shot_neutral_offset + 24].copy_from_slice(&neutral);
     }
 
     /// Length of the DNG header in bytes (also equal to `StripOffsets`).
@@ -627,8 +653,9 @@ impl DngTemplate {
         let meta_idx = clip.frames[frame_index].meta_idx as usize;
         if meta_idx > 0 {
             if let Some(meta) = clip.dynamic_metas.get(meta_idx) {
-                let neutral =
-                    encode_as_shot_neutral(meta.wb_gain_r, meta.wb_gain_g, meta.wb_gain_b);
+                let neutral = self.wb_override.unwrap_or_else(|| {
+                    encode_as_shot_neutral(meta.wb_gain_r, meta.wb_gain_g, meta.wb_gain_b)
+                });
                 hdr[self.as_shot_neutral_offset..self.as_shot_neutral_offset + 24]
                     .copy_from_slice(&neutral);
                 let exp = encode_rational(meta.shutter_us.max(1) as u32, 1_000_000);

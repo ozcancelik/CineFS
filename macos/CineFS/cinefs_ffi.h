@@ -81,6 +81,29 @@ char* cinefs_resolve_import(
     uint32_t timeout_secs
 );
 
+/* ---- Per-clip look (player adjustments) ----
+   Always shown in the player. With apply_to_dng = 1, exposure and white balance are also written
+   into the DNG metadata (BaselineExposure / AsShotNeutral); everything else is preview-only. */
+typedef struct {
+    float exposure_ev;   /* -4 .. 4 */
+    float kelvin;        /* 0 = as-shot white balance, else 2000 .. 12000 */
+    float tint;          /* -150 .. 150 */
+    float contrast;      /* the rest: -100 .. 100, 0 = neutral (preview only) */
+    float highlights;
+    float shadows;
+    float saturation;
+    float vibrance;
+    float clarity;
+    uint32_t highlight_recovery; /* preview only */
+    uint32_t apply_to_dng;
+} CineFsLook;
+void cinefs_set_look_store(const char* path); /* file remembering looks across launches; call before mounting */
+/* as_shot_* = 0 when the clip has no colour matrix. Returns 1 on success. */
+uint32_t cinefs_clip_look_get(const CineFsMountHandle* handle, size_t clip_index, CineFsLook* out,
+    float* as_shot_kelvin, float* as_shot_tint);
+/* Returns 1 when the DNG output changed (refresh the clip in the editing application). */
+uint32_t cinefs_clip_look_set(const CineFsMountHandle* handle, size_t clip_index, const CineFsLook* look);
+
 /* ---- GPU player (wgpu). All calls must be made from the main thread. ---- */
 typedef struct CineFsPlayer CineFsPlayer;
 CineFsPlayer* cinefs_player_create(const CineFsMountHandle* handle, size_t clip_index, void* ns_view, uint32_t width, uint32_t height, char** out_error);

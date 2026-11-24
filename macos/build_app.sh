@@ -44,6 +44,7 @@ for ARCH in ${MACOS_ARCHS}; do
         -target "${ARCH}-apple-macos${MIN_MACOS}" \
         -import-objc-header "${ROOT_DIR}/macos/CineFS/cinefs_ffi.h" \
         "${ROOT_DIR}/macos/CineFS/CineFSApp.swift" \
+        "${ROOT_DIR}/macos/CineFS/LookPanel.swift" \
         "${ROOT_DIR}/target/${TRIPLE}/release/libcinefs_player.a" \
         -framework AppKit \
         -framework Metal \

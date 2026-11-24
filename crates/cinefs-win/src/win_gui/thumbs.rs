@@ -39,7 +39,7 @@ pub fn set_main_window(hwnd: *mut c_void) {
     MAIN_HWND.store(hwnd as usize, Ordering::Relaxed);
 }
 
-fn repaint_main_window() {
+pub fn repaint_main_window() {
     let h = MAIN_HWND.load(Ordering::Relaxed);
     if h != 0 {
         unsafe {

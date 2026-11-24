@@ -27,6 +27,8 @@ pub struct Settings {
     /// Player output volume 0..1 and mute, shared by every player window.
     pub player_volume: f32,
     pub player_muted: bool,
+    /// Player look bar (exposure / white balance) shown.
+    pub player_show_look: bool,
 }
 
 impl Default for Settings {
@@ -42,6 +44,7 @@ impl Default for Settings {
             stretch_mode: 0,
             player_volume: 1.0,
             player_muted: false,
+            player_show_look: false,
         }
     }
 }
@@ -202,6 +205,11 @@ impl Settings {
                         s.player_muted = b;
                     }
                 }
+                "player_show_look" => {
+                    if let Some(b) = parse_bool(v) {
+                        s.player_show_look = b;
+                    }
+                }
                 _ => {}
             }
         }
@@ -212,7 +220,7 @@ impl Settings {
         format!(
             "# CineFS preferences (defaults for clips mounted from now on)\n\
              mode={}\nauto_open_explorer={}\nstretch_bake={}\nfocus_fix={}\ndual_iso={}\nbad_pixels={}\nstripes={}\nstretch_mode={}\n\
-             player_volume={:.3}\nplayer_muted={}\n",
+             player_volume={:.3}\nplayer_muted={}\nplayer_show_look={}\n",
             mode_key(self.mode),
             self.auto_open_explorer as u8,
             self.stretch_bake as u8,
@@ -223,6 +231,7 @@ impl Settings {
             self.stretch_mode,
             self.player_volume,
             self.player_muted as u8,
+            self.player_show_look as u8,
         )
     }
 
@@ -259,6 +268,7 @@ mod tests {
             stretch_mode: 3,
             player_volume: 0.25,
             player_muted: true,
+            player_show_look: true,
         };
         assert_eq!(Settings::parse(&s.to_text()), s);
     }

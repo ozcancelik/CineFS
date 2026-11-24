@@ -17,6 +17,7 @@ pub mod focus_probe;
 pub mod levels;
 pub mod lj92;
 pub mod log;
+pub mod look;
 pub mod mcraw;
 pub mod mlv;
 pub mod nfs;

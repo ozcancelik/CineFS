@@ -7,8 +7,13 @@
 //! when the clip has sound (see `cinefs_player::audio`).
 //!
 //! Keys (same as the Mac player): Space play/pause, ←/→ one frame (Shift: 10), Home/End, L loop, M mute.
+//!
+//! The adjustments sidebar (toggled from the transport bar) sets the clip's look: always shown in
+//! the player, and with "Apply to DNG" exposure and white balance are also written into the DNG
+//! metadata (see `cinefs_core::look`).
 
 use super::*;
+use cinefs_core::look::{self, ClipLook};
 use cinefs_core::vfs::{CineFs, MountedClip};
 use cinefs_player::player::Player;
 use cinefs_player::raw_window_handle::{
@@ -35,6 +40,9 @@ extern "system" {
     fn MoveWindow(hWnd: *mut c_void, X: i32, Y: i32, nWidth: i32, nHeight: i32, bRepaint: i32) -> i32;
     fn AdjustWindowRectEx(lpRect: *mut Rect, dwStyle: u32, bMenu: i32, dwExStyle: u32) -> i32;
     fn IsIconic(hWnd: *mut c_void) -> i32;
+    fn GetWindowRect(hWnd: *mut c_void, lpRect: *mut Rect) -> i32;
+    fn ScreenToClient(hWnd: *mut c_void, lpPoint: *mut Point) -> i32;
+    fn GetCursorPos(lpPoint: *mut Point) -> i32;
 }
 
 #[link(name = "dwmapi", kind = "raw-dylib")]
@@ -45,6 +53,9 @@ extern "system" {
 const WM_ACTIVATE: u32 = 0x0006;
 const WM_KEYDOWN: u32 = 0x0100;
 const WM_CAPTURECHANGED: u32 = 0x0215;
+const WM_LBUTTONDBLCLK: u32 = 0x0203;
+const WM_MOUSEWHEEL_MSG: u32 = 0x020A;
+const CS_DBLCLKS: u32 = 0x0008;
 const WM_APP_TICK: u32 = 0x8000 + 17;
 const WS_CHILD: u32 = 0x4000_0000;
 const WS_CLIPSIBLINGS: u32 = 0x0400_0000;
@@ -56,11 +67,14 @@ const VIDEO_CLASS: &str = "CineFSPlayerVideoClass";
 
 /// Transport bar height at 96 dpi.
 const BAR_H: i32 = 44;
+/// Adjustments sidebar width at 96 dpi (same as the Mac panel).
+const SIDE_W: i32 = 268;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Drag {
     Seek,
     Volume,
+    Adjust(Adj),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -70,12 +84,28 @@ enum Part {
     Mute,
     Volume,
     Loop,
+    Look,
 }
 
 struct PlayerWin {
     hwnd: *mut c_void,
     video: *mut c_void,
     player: Player,
+    vfs: Arc<CineFs>,
+    clip_index: usize,
+    show_look: bool,
+    look: ClipLook,
+    /// As-shot white balance as (kelvin, tint); `None` when the clip has no colour matrix.
+    as_shot: Option<(f32, f32)>,
+    look_parts: Vec<(LookPart, Rect)>,
+    look_hover: Option<LookPart>,
+    /// The DNG output changed and the clip list has not been told yet (sent when a drag ends).
+    dng_dirty: bool,
+    /// Sidebar: left edge in client coordinates, scroll offset / limit, collapsed sections.
+    side_x: i32,
+    look_scroll: i32,
+    look_max_scroll: i32,
+    collapsed: [bool; 3],
     dpi: i32,
     has_audio: bool,
     volume: f32,
@@ -126,7 +156,7 @@ unsafe fn register_classes() {
     ] {
         let wc = WndClassExW {
             cb_size: size_of::<WndClassExW>() as u32,
-            style: 0,
+            style: CS_DBLCLKS,
             lpfn_wnd_proc: proc_,
             cb_cls_extra: 0,
             cb_wnd_extra: 0,
@@ -161,6 +191,9 @@ pub(super) unsafe fn open(vfs: Arc<CineFs>, clip_index: usize, title: &str, star
         return Ok(());
     }
     let clip: Arc<MountedClip> = vfs.clips.get(clip_index).cloned().ok_or("clip index out of range")?;
+    let prefs = crate::settings::Settings::load(&settings_path());
+    let clip_look = clip.look();
+    let as_shot = clip.as_shot_kelvin_tint();
     register_classes();
     let h_inst = GetModuleHandleW(ptr::null());
 
@@ -189,9 +222,10 @@ pub(super) unsafe fn open(vfs: Arc<CineFs>, clip_index: usize, title: &str, star
     apply_dark_titlebar(hwnd);
     let dpi = get_window_dpi(hwnd);
     let bar_h = scale_dpi(BAR_H, dpi);
+    let side = if prefs.player_show_look { scale_dpi(SIDE_W, dpi) } else { 0 };
     let video_w = scale_dpi(960, dpi);
     let video_h = ((video_w as f64 / aspect).round() as i32).clamp(scale_dpi(240, dpi), scale_dpi(720, dpi));
-    let mut rc = Rect { left: 0, top: 0, right: video_w, bottom: video_h + bar_h };
+    let mut rc = Rect { left: 0, top: 0, right: video_w + side, bottom: video_h + bar_h };
     AdjustWindowRectEx(&mut rc, style, 0, 0);
     SetWindowPos(hwnd, ptr::null_mut(), 0, 0, rc.right - rc.left, rc.bottom - rc.top, 0x0002 | 0x0004); // NOMOVE | NOZORDER
 
@@ -225,7 +259,7 @@ pub(super) unsafe fn open(vfs: Arc<CineFs>, clip_index: usize, title: &str, star
         raw_display_handle: Some(RawDisplayHandle::Windows(WindowsDisplayHandle::new())),
         raw_window_handle: RawWindowHandle::Win32(wh),
     };
-    let player = match Player::new(clip, target, video_w as u32, video_h as u32) {
+    let player = match Player::new(clip.clone(), target, video_w as u32, video_h as u32) {
         Ok(p) => p,
         Err(e) => {
             DestroyWindow(hwnd);
@@ -237,12 +271,23 @@ pub(super) unsafe fn open(vfs: Arc<CineFs>, clip_index: usize, title: &str, star
         player.engine.seek(start_frame as f64);
     }
 
-    let prefs = crate::settings::Settings::load(&settings_path());
     let has_audio = player.has_audio();
     let state = Box::new(PlayerWin {
         hwnd,
         video,
         player,
+        vfs: vfs.clone(),
+        clip_index,
+        show_look: prefs.player_show_look,
+        look: clip_look,
+        as_shot,
+        look_parts: Vec::new(),
+        look_hover: None,
+        dng_dirty: false,
+        side_x: 0,
+        look_scroll: 0,
+        look_max_scroll: 0,
+        collapsed: [false; 3],
         dpi,
         has_audio,
         volume: prefs.player_volume,
@@ -327,13 +372,16 @@ unsafe fn invalidate_bar(st: &PlayerWin) {
     let mut rc = Rect::default();
     GetClientRect(st.hwnd, &mut rc);
     rc.top = rc.bottom - scale_dpi(BAR_H, st.dpi);
+    rc.right -= side_w(st);
     InvalidateRect(st.hwnd, &rc, 0);
 }
 
+/// Video fills the area left of the sidebar and above the transport bar.
 unsafe fn layout_video(st: &mut PlayerWin) {
     let mut rc = Rect::default();
     GetClientRect(st.hwnd, &mut rc);
-    let w = (rc.right - rc.left).max(1);
+    st.side_x = rc.right - side_w(st);
+    let w = (rc.right - rc.left - side_w(st)).max(1);
     let h = (rc.bottom - rc.top - scale_dpi(BAR_H, st.dpi)).max(1);
     MoveWindow(st.video, 0, 0, w, h, 0);
     st.player.resize(w as u32, h as u32);
@@ -385,8 +433,621 @@ unsafe fn drag_to(st: &mut PlayerWin, drag: Drag, x: i32) {
                 apply_volume(st);
             }
         }
+        Drag::Adjust(a) => {
+            if let Some(r) = look_part_rect(st, LookPart::Slider(a)) {
+                let knob = scale_dpi(11, st.dpi) / 2;
+                let p = slider_fraction(r, x - st.side_x, knob);
+                set_look(st, with_adj(st, a, a.value_at(p)));
+                invalidate_look(st);
+            }
+        }
     }
     invalidate_bar(st);
+}
+
+// ---- Adjustments sidebar ------------------------------------------------------------------
+//
+// Same layout and colours as the Mac panel (`macos/CineFS/LookPanel.swift`): output switch on
+// top, then collapsible RAW / Tone / Presence sections of thin sliders. Double-click a slider to
+// reset it; the mouse wheel scrolls the sidebar.
+
+/// One slider of the sidebar.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Adj {
+    Exposure,
+    Temp,
+    Tint,
+    Contrast,
+    Highlights,
+    Shadows,
+    Clarity,
+    Vibrance,
+    Saturation,
+}
+
+impl Adj {
+    fn label(self) -> &'static str {
+        match self {
+            Adj::Exposure => "Exposure",
+            Adj::Temp => "Temperature",
+            Adj::Tint => "Tint",
+            Adj::Contrast => "Contrast",
+            Adj::Highlights => "Highlights",
+            Adj::Shadows => "Shadows",
+            Adj::Clarity => "Clarity",
+            Adj::Vibrance => "Vibrance",
+            Adj::Saturation => "Saturation",
+        }
+    }
+
+    fn range(self) -> (f32, f32) {
+        match self {
+            Adj::Exposure => (look::EXPOSURE_MIN, look::EXPOSURE_MAX),
+            Adj::Temp => (look::KELVIN_MIN, look::KELVIN_MAX),
+            Adj::Tint => (look::TINT_MIN, look::TINT_MAX),
+            _ => (look::ADJUST_MIN, look::ADJUST_MAX),
+        }
+    }
+
+    fn step(self) -> f32 {
+        match self {
+            Adj::Exposure => 0.05,
+            Adj::Temp => 50.0,
+            _ => 1.0,
+        }
+    }
+
+    fn is_wb(self) -> bool {
+        matches!(self, Adj::Temp | Adj::Tint)
+    }
+
+    /// Slider position 0..1 of `v` (temperature is spaced evenly in mired, like the Mac panel).
+    fn pos(self, v: f32) -> f64 {
+        let (lo, hi) = self.range();
+        if self == Adj::Temp {
+            let (a, b) = (1.0 / lo as f64, 1.0 / hi as f64);
+            return ((a - 1.0 / v as f64) / (a - b)).clamp(0.0, 1.0);
+        }
+        frac_of(v, lo, hi)
+    }
+
+    fn value_at(self, p: f64) -> f32 {
+        let (lo, hi) = self.range();
+        let p = p.clamp(0.0, 1.0);
+        if self == Adj::Temp {
+            let (a, b) = (1.0 / lo as f64, 1.0 / hi as f64);
+            let v = (1.0 / (a - p * (a - b))) as f32;
+            return ((v / self.step()).round() * self.step()).clamp(lo, hi);
+        }
+        snap(lo, hi, p, self.step())
+    }
+
+    fn text(self, v: f32) -> String {
+        match self {
+            Adj::Exposure => signed(v, 2),
+            Adj::Temp => format!("{} K", v.round() as i32),
+            _ => signed(v, 0),
+        }
+    }
+}
+
+/// "+0.70" / "−12" / "0" (with a real minus sign).
+fn signed(v: f32, decimals: usize) -> String {
+    let s = format!("{:.*}", decimals, v.abs());
+    if s.parse::<f32>().unwrap_or(0.0) == 0.0 {
+        return format!("{:.*}", decimals, 0.0);
+    }
+    format!("{}{s}", if v > 0.0 { "+" } else { "\u{2212}" })
+}
+
+/// Value at fraction `f` of `lo..hi`, rounded to `step`.
+fn snap(lo: f32, hi: f32, f: f64, step: f32) -> f32 {
+    let v = lo + (hi - lo) * f as f32;
+    ((v / step).round() * step).clamp(lo, hi)
+}
+
+fn frac_of(v: f32, lo: f32, hi: f32) -> f64 {
+    ((v - lo) / (hi - lo)).clamp(0.0, 1.0) as f64
+}
+
+/// White balance in effect (custom, else as shot); `None` when the clip has no colour matrix.
+fn current_wb(st: &PlayerWin) -> Option<(f32, f32)> {
+    st.as_shot.map(|a| st.look.white_balance.unwrap_or(a))
+}
+
+fn adj_value(st: &PlayerWin, a: Adj) -> f32 {
+    let l = &st.look;
+    match a {
+        Adj::Exposure => l.exposure_ev,
+        Adj::Temp => current_wb(st).map_or(5600.0, |w| w.0),
+        Adj::Tint => current_wb(st).map_or(0.0, |w| w.1),
+        Adj::Contrast => l.contrast,
+        Adj::Highlights => l.highlights,
+        Adj::Shadows => l.shadows,
+        Adj::Clarity => l.clarity,
+        Adj::Vibrance => l.vibrance,
+        Adj::Saturation => l.saturation,
+    }
+}
+
+fn with_adj(st: &PlayerWin, a: Adj, v: f32) -> ClipLook {
+    let mut l = st.look;
+    match a {
+        Adj::Exposure => l.exposure_ev = v,
+        Adj::Temp | Adj::Tint => {
+            if let Some((k, t)) = current_wb(st) {
+                l.white_balance = Some(if a == Adj::Temp { (v, t) } else { (k, v) });
+            }
+        }
+        Adj::Contrast => l.contrast = v,
+        Adj::Highlights => l.highlights = v,
+        Adj::Shadows => l.shadows = v,
+        Adj::Clarity => l.clarity = v,
+        Adj::Vibrance => l.vibrance = v,
+        Adj::Saturation => l.saturation = v,
+    }
+    l
+}
+
+/// Double-click: back to neutral (white balance back to as shot).
+fn reset_adj(st: &PlayerWin, a: Adj) -> ClipLook {
+    if a.is_wb() {
+        return ClipLook { white_balance: None, ..st.look };
+    }
+    with_adj(st, a, 0.0)
+}
+
+fn adj_is_default(st: &PlayerWin, a: Adj) -> bool {
+    if a.is_wb() {
+        st.look.white_balance.is_none()
+    } else {
+        adj_value(st, a) == 0.0
+    }
+}
+
+/// Controls of the sidebar (rectangles in sidebar coordinates, scroll already applied).
+#[derive(Clone, Copy, PartialEq)]
+enum LookPart {
+    Reset,
+    Preview,
+    Apply,
+    AsShot,
+    Section(usize),
+    Label(Adj),
+    Slider(Adj),
+    Recovery,
+}
+
+const SECTIONS: [&str; 3] = ["RAW", "TONE", "PRESENCE"];
+
+// Sidebar palette (matches the Mac panel).
+const SIDE_BG: u32 = 0x1D1D1F;
+const SIDE_HAIR: u32 = 0x2C2C2E;
+const SIDE_TRACK: u32 = 0x3A3A3C;
+const SIDE_TITLE: u32 = 0xEBEBED;
+const SIDE_LABEL: u32 = 0xD2D2D4;
+const SIDE_VALUE: u32 = 0x8E8E90;
+const SIDE_VALUE_ON: u32 = 0xE8E8EA;
+const SIDE_SECTION: u32 = 0x7C7C7E;
+const SIDE_CAPTION: u32 = 0x6E6E70;
+const SIDE_SEG_BG: u32 = 0x2A2A2C;
+const SIDE_SEG_SEL: u32 = 0x47474A;
+const SIDE_SEG_HOVER: u32 = 0x353538;
+
+/// Mixes two 0xRRGGBB colours (`t` = share of `b`).
+fn mix(a: u32, b: u32, t: f32) -> u32 {
+    let ch = |c: u32, s: u32| ((c >> s) & 0xFF) as f32;
+    let l = |s: u32| (ch(a, s) + (ch(b, s) - ch(a, s)) * t).round().clamp(0.0, 255.0) as u32;
+    (l(16) << 16) | (l(8) << 8) | l(0)
+}
+
+/// Colour at `t` (0..1) along a three-stop gradient.
+fn gradient3(stops: [u32; 3], t: f32) -> u32 {
+    if t < 0.5 {
+        mix(stops[0], stops[1], t * 2.0)
+    } else {
+        mix(stops[1], stops[2], (t - 0.5) * 2.0)
+    }
+}
+
+const TEMP_STOPS: [u32; 3] = [0x598CFF, 0xD9D9D9, 0xFFAD40];
+const TINT_STOPS: [u32; 3] = [0x59D966, 0xD9D9D9, 0xF266D9];
+
+fn side_w(st: &PlayerWin) -> i32 {
+    if st.show_look { scale_dpi(SIDE_W, st.dpi) } else { 0 }
+}
+
+fn look_part_at(st: &PlayerWin, x: i32, y: i32) -> Option<LookPart> {
+    st.look_parts
+        .iter()
+        .find(|(_, r)| x >= r.left && x < r.right && y >= r.top && y < r.bottom)
+        .map(|(p, _)| *p)
+}
+
+fn look_part_rect(st: &PlayerWin, part: LookPart) -> Option<Rect> {
+    st.look_parts.iter().find(|(p, _)| *p == part).map(|(_, r)| *r)
+}
+
+/// Sets the clip's look; the player shows it on its next tick.
+fn set_look(st: &mut PlayerWin, l: ClipLook) {
+    st.look = l.sanitized();
+    if st.player.clip().set_look(st.look) {
+        st.dng_dirty = true;
+    }
+}
+
+/// Tells the clip list once the DNG output changed (after a drag or click, not on every step).
+fn flush_dng(st: &mut PlayerWin) {
+    if std::mem::take(&mut st.dng_dirty) {
+        super::clip_look_dng_changed(&st.vfs, st.clip_index);
+    }
+}
+
+unsafe fn invalidate_look(st: &PlayerWin) {
+    if !st.show_look {
+        return;
+    }
+    let mut rc = Rect::default();
+    GetClientRect(st.hwnd, &mut rc);
+    rc.left = rc.right - side_w(st);
+    InvalidateRect(st.hwnd, &rc, 0);
+}
+
+unsafe fn toggle_look_bar(st: &mut PlayerWin) {
+    st.show_look = !st.show_look;
+    st.look_hover = None;
+    let path = settings_path();
+    let mut s = crate::settings::Settings::load(&path);
+    s.player_show_look = st.show_look;
+    if let Err(e) = s.save(&path) {
+        cinefs_core::log_warn!("Could not save player settings: {e}");
+    }
+    // Widen / narrow the window so the picture keeps its size.
+    let delta = scale_dpi(SIDE_W, st.dpi) * if st.show_look { 1 } else { -1 };
+    let mut wr = Rect::default();
+    GetWindowRect(st.hwnd, &mut wr);
+    SetWindowPos(st.hwnd, ptr::null_mut(), 0, 0, wr.right - wr.left + delta, wr.bottom - wr.top, 0x0002 | 0x0004);
+    layout_video(st);
+    InvalidateRect(st.hwnd, ptr::null(), 0);
+}
+
+/// Mouse down in the sidebar (`x`, `y` in sidebar coordinates).
+unsafe fn look_click(st: &mut PlayerWin, x: i32, y: i32, double: bool) {
+    let mut drag = None;
+    match look_part_at(st, x, y) {
+        Some(LookPart::Slider(a) | LookPart::Label(a)) if double => set_look(st, reset_adj(st, a)),
+        Some(LookPart::Slider(a)) if !a.is_wb() || st.as_shot.is_some() => drag = Some(Drag::Adjust(a)),
+        Some(LookPart::Reset) => set_look(st, st.look.reset()),
+        Some(LookPart::Preview) => set_look(st, ClipLook { apply_to_dng: false, ..st.look }),
+        Some(LookPart::Apply) => set_look(st, ClipLook { apply_to_dng: true, ..st.look }),
+        Some(LookPart::AsShot) => set_look(st, ClipLook { white_balance: None, ..st.look }),
+        Some(LookPart::Recovery) => {
+            set_look(st, ClipLook { highlight_recovery: !st.look.highlight_recovery, ..st.look })
+        }
+        Some(LookPart::Section(i)) => st.collapsed[i] = !st.collapsed[i],
+        _ => {}
+    }
+    if let Some(d) = drag {
+        st.drag = Some(d);
+        SetCapture(st.hwnd);
+        drag_to(st, d, x + st.side_x);
+    } else {
+        flush_dng(st);
+    }
+    invalidate_look(st);
+}
+
+/// Scrolls the sidebar by a mouse-wheel `delta`.
+unsafe fn scroll_look(st: &mut PlayerWin, delta: i32) {
+    let next = (st.look_scroll - delta * scale_dpi(48, st.dpi) / 120).clamp(0, st.look_max_scroll);
+    if next != st.look_scroll {
+        st.look_scroll = next;
+        invalidate_look(st);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct Font {
+    px: i32,
+    weight: i32,
+    face: &'static str,
+}
+
+const F_TITLE: Font = Font { px: 13, weight: 600, face: "Segoe UI" };
+const F_LABEL: Font = Font { px: 12, weight: 400, face: "Segoe UI" };
+const F_SECTION: Font = Font { px: 11, weight: 600, face: "Segoe UI" };
+const F_SEG: Font = Font { px: 12, weight: 400, face: "Segoe UI" };
+const F_SEG_ON: Font = Font { px: 12, weight: 600, face: "Segoe UI" };
+const F_CAPTION: Font = Font { px: 11, weight: 400, face: "Segoe UI" };
+const F_TAG: Font = Font { px: 9, weight: 700, face: "Segoe UI" };
+const F_GLYPH: Font = Font { px: 12, weight: 400, face: "Segoe MDL2 Assets" };
+const F_CHEVRON: Font = Font { px: 8, weight: 400, face: "Segoe MDL2 Assets" };
+
+struct PanelText {
+    text: String,
+    rect: Rect,
+    color: u32,
+    font: Font,
+    flags: u32,
+}
+
+fn text(texts: &mut Vec<PanelText>, s: impl Into<String>, rect: Rect, color: u32, font: Font, flags: u32) {
+    texts.push(PanelText { text: s.into(), rect, color, font, flags: flags | DT_SINGLELINE });
+}
+
+/// Thin slider: 3 px track (plain or a colour gradient), an amber span from the origin to the
+/// thumb for plain tracks, and a white thumb.
+fn draw_thin_slider(canvas: &mut Canvas, r: Rect, pos: f64, origin: Option<f64>, stops: Option<[u32; 3]>, dpi: i32) {
+    let knob = scale_dpi(11, dpi) as f32 / 2.0;
+    let x0 = r.left as f32 + knob;
+    let width = (r.right - r.left) as f32 - 2.0 * knob;
+    let cy = (r.top + r.bottom) / 2;
+    let th = scale_dpi(3, dpi).max(2);
+    let ty = cy - th / 2;
+    match stops {
+        Some(s) => {
+            for x in r.left..r.right {
+                let t = ((x - r.left) as f32 / (r.right - r.left - 1).max(1) as f32).clamp(0.0, 1.0);
+                canvas.fill_rect(x, ty, 1, th, mix(SIDE_BG, gradient3(s, t), 0.6));
+            }
+        }
+        None => canvas.draw_rounded_rect(r.left, ty, r.right - r.left, th, th as f32 / 2.0, SIDE_TRACK, 255, None),
+    }
+    let kx = x0 + width * pos.clamp(0.0, 1.0) as f32;
+    if stops.is_none() {
+        if let Some(o) = origin {
+            let ox = x0 + width * o as f32;
+            canvas.fill_rect(ox.round() as i32, cy - scale_dpi(3, dpi), 1, scale_dpi(7, dpi), 0x5A5A5C);
+            let (a, b) = (ox.min(kx).round() as i32, ox.max(kx).round() as i32);
+            if b > a {
+                canvas.draw_rounded_rect(a, ty, b - a, th, th as f32 / 2.0, COL_ACCENT, 255, None);
+            }
+        }
+    }
+    canvas.fill_circle(kx, cy as f32 + 0.5, knob + 1.0, 0x000000, 110);
+    canvas.fill_circle(kx, cy as f32, knob, 0xFFFFFF, 255);
+}
+
+/// Paints the sidebar (`client_w` x `client_h` client area) and records its hit regions.
+unsafe fn paint_look(st: &mut PlayerWin, hdc_win: *mut c_void, client_w: i32, client_h: i32) {
+    let dpi = st.dpi;
+    let w = side_w(st);
+    if w <= 0 {
+        st.look_parts.clear();
+        return;
+    }
+    let h = client_h.max(1);
+    st.side_x = client_w - w;
+    let s = |v: i32| scale_dpi(v, dpi);
+    let l = st.look;
+    let hover = st.look_hover;
+    let collapsed = st.collapsed;
+    let as_shot = st.as_shot;
+    let values: Vec<(Adj, f32, bool)> = [
+        Adj::Exposure,
+        Adj::Temp,
+        Adj::Tint,
+        Adj::Contrast,
+        Adj::Highlights,
+        Adj::Shadows,
+        Adj::Clarity,
+        Adj::Vibrance,
+        Adj::Saturation,
+    ]
+    .into_iter()
+    .map(|a| (a, adj_value(st, a), adj_is_default(st, a)))
+    .collect();
+    let value_of = |a: Adj| values.iter().find(|v| v.0 == a).map(|v| (v.1, v.2)).unwrap_or((0.0, true));
+    let scroll = st.look_scroll;
+    let mut parts: Vec<(LookPart, Rect)> = Vec::new();
+    let mut content_h = 0;
+
+    blit_panel(hdc_win, st.side_x, 0, w, h, dpi, |canvas| {
+        let mut texts: Vec<PanelText> = Vec::new();
+        canvas.clear(SIDE_BG);
+        canvas.fill_rect(0, 0, 1, h, 0x000000);
+        let pad = s(16);
+        let inner = w - 2 * pad;
+        let mut y = -scroll;
+        let part = |parts: &mut Vec<(LookPart, Rect)>, p: LookPart, r: Rect| parts.push((p, r));
+
+        // Header: title + reset.
+        text(&mut texts, "Adjustments", Rect { left: pad, top: y + s(12), right: w - pad - s(26), bottom: y + s(34) }, SIDE_TITLE, F_TITLE, DT_LEFT | DT_VCENTER);
+        let neutral = l.is_neutral();
+        let rr = Rect { left: w - pad - s(22), top: y + s(12), right: w - pad, bottom: y + s(34) };
+        if hover == Some(LookPart::Reset) && !neutral {
+            canvas.draw_rounded_rect(rr.left, rr.top, rr.right - rr.left, rr.bottom - rr.top, s(5) as f32, SIDE_SEG_HOVER, 255, None);
+        }
+        text(&mut texts, "\u{E7A7}", rr, if neutral { 0x4A4A4C } else { 0xC8C8CA }, F_GLYPH, DT_CENTER | DT_VCENTER);
+        part(&mut parts, LookPart::Reset, rr);
+
+        // Output switch.
+        let sw = Rect { left: pad, top: y + s(44), right: w - pad, bottom: y + s(72) };
+        canvas.draw_rounded_rect(sw.left, sw.top, inner, sw.bottom - sw.top, s(7) as f32, SIDE_SEG_BG, 255, None);
+        let half = (inner - s(4)) / 2;
+        for (i, (label, on, p)) in [("Preview", !l.apply_to_dng, LookPart::Preview), ("Apply to DNG", l.apply_to_dng, LookPart::Apply)]
+            .into_iter()
+            .enumerate()
+        {
+            let r = Rect { left: sw.left + s(2) + i as i32 * half, top: sw.top + s(2), right: sw.left + s(2) + (i as i32 + 1) * half, bottom: sw.bottom - s(2) };
+            if on || hover == Some(p) {
+                let fill = if on { SIDE_SEG_SEL } else { SIDE_SEG_HOVER };
+                canvas.draw_rounded_rect(r.left, r.top, r.right - r.left, r.bottom - r.top, s(5) as f32, fill, 255, None);
+            }
+            text(&mut texts, label, r, if on { 0xFFFFFF } else { 0x8C8C8E }, if on { F_SEG_ON } else { F_SEG }, DT_CENTER | DT_VCENTER);
+            part(&mut parts, p, r);
+        }
+        let caption = if l.apply_to_dng {
+            "Exposure and white balance are written to the DNG."
+        } else {
+            "Adjustments are shown in this player only."
+        };
+        text(&mut texts, caption, Rect { left: pad, top: y + s(78), right: w - pad, bottom: y + s(96) }, SIDE_CAPTION, F_CAPTION, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
+        y += s(108);
+        canvas.fill_rect(0, y, w, 1, SIDE_HAIR);
+        y += 1;
+
+        // Sections.
+        let rows: [&[Adj]; 3] = [
+            if as_shot.is_some() { &[Adj::Exposure, Adj::Temp, Adj::Tint] } else { &[Adj::Exposure] },
+            &[Adj::Contrast, Adj::Highlights, Adj::Shadows],
+            &[Adj::Clarity, Adj::Vibrance, Adj::Saturation],
+        ];
+        for (si, title) in SECTIONS.iter().enumerate() {
+            let hr = Rect { left: 0, top: y, right: w, bottom: y + s(34) };
+            let chevron = if collapsed[si] { "\u{E76C}" } else { "\u{E70D}" };
+            text(&mut texts, chevron, Rect { left: pad - s(2), top: hr.top, right: pad + s(10), bottom: hr.bottom }, SIDE_SECTION, F_CHEVRON, DT_LEFT | DT_VCENTER);
+            text(&mut texts, *title, Rect { left: pad + s(14), top: hr.top, right: w / 2, bottom: hr.bottom }, SIDE_SECTION, F_SECTION, DT_LEFT | DT_VCENTER);
+            part(&mut parts, LookPart::Section(si), Rect { right: w / 2, ..hr });
+            // Tag: where these values go (only shown while "Apply to DNG" is on).
+            let mut right = w - pad;
+            if l.apply_to_dng {
+                let dng = si == 0;
+                let tw = s(if dng { 32 } else { 48 });
+                let tr = Rect { left: right - tw, top: hr.top + s(10), right, bottom: hr.top + s(25) };
+                let (fg, bg) = if dng { (COL_ACCENT, mix(SIDE_BG, COL_ACCENT, 0.16)) } else { (0x8A8A8C, 0x2E2E30) };
+                canvas.draw_rounded_rect(tr.left, tr.top, tw, tr.bottom - tr.top, (tr.bottom - tr.top) as f32 / 2.0, bg, 255, None);
+                text(&mut texts, if dng { "DNG" } else { "PREVIEW" }, tr, fg, F_TAG, DT_CENTER | DT_VCENTER);
+                right = tr.left - s(8);
+            }
+            if si == 0 && as_shot.is_some() && l.white_balance.is_some() {
+                let ar = Rect { left: right - s(72), top: hr.top, right, bottom: hr.bottom };
+                let c = if hover == Some(LookPart::AsShot) { mix(COL_ACCENT, 0xFFFFFF, 0.3) } else { COL_ACCENT };
+                text(&mut texts, "As Shot WB", ar, c, F_CAPTION, DT_RIGHT | DT_VCENTER);
+                part(&mut parts, LookPart::AsShot, ar);
+            }
+            y = hr.bottom;
+
+            if !collapsed[si] {
+                for &a in rows[si] {
+                    let (v, is_default) = value_of(a);
+                    let lr = Rect { left: pad, top: y, right: w - pad, bottom: y + s(17) };
+                    text(&mut texts, a.label(), lr, SIDE_LABEL, F_LABEL, DT_LEFT | DT_VCENTER);
+                    text(&mut texts, a.text(v), lr, if is_default { SIDE_VALUE } else { SIDE_VALUE_ON }, F_LABEL, DT_RIGHT | DT_VCENTER);
+                    part(&mut parts, LookPart::Label(a), lr);
+                    let tr = Rect { left: pad, top: y + s(19), right: w - pad, bottom: y + s(35) };
+                    let stops = match a {
+                        Adj::Temp => Some(TEMP_STOPS),
+                        Adj::Tint => Some(TINT_STOPS),
+                        _ => None,
+                    };
+                    draw_thin_slider(canvas, tr, a.pos(v), Some(a.pos(0.0)), stops, dpi);
+                    part(&mut parts, LookPart::Slider(a), tr);
+                    y += s(35 + 12);
+                }
+                if si == 0 && as_shot.is_none() {
+                    let cr = Rect { left: pad, top: y, right: w - pad, bottom: y + s(16) };
+                    text(&mut texts, "White balance: as shot (no colour matrix).", cr, SIDE_VALUE, F_CAPTION, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
+                    y += s(16 + 12);
+                }
+                if si == 1 {
+                    let rr = Rect { left: pad, top: y, right: w - pad, bottom: y + s(18) };
+                    text(&mut texts, "Highlight recovery", rr, SIDE_LABEL, F_LABEL, DT_LEFT | DT_VCENTER);
+                    let (sw_w, sw_h) = (s(26), s(15));
+                    let sx = rr.right - sw_w;
+                    let sy = (rr.top + rr.bottom - sw_h) / 2;
+                    let on = l.highlight_recovery;
+                    canvas.draw_rounded_rect(sx, sy, sw_w, sw_h, sw_h as f32 / 2.0, if on { COL_ACCENT } else { 0x3A3A3C }, 255, None);
+                    let kr = s(11) as f32 / 2.0;
+                    let kx = if on { (sx + sw_w) as f32 - s(2) as f32 - kr } else { sx as f32 + s(2) as f32 + kr };
+                    canvas.fill_circle(kx, (sy + sw_h / 2) as f32, kr, 0xFFFFFF, 255);
+                    part(&mut parts, LookPart::Recovery, rr);
+                    y += s(18 + 12);
+                }
+                y += s(2);
+            }
+            if si + 1 < SECTIONS.len() {
+                canvas.fill_rect(0, y, w, 1, SIDE_HAIR);
+                y += 1;
+            }
+        }
+        content_h = y + scroll + s(16);
+        texts
+    });
+    st.look_parts = parts;
+    st.look_max_scroll = (content_h - h).max(0);
+    if st.look_scroll > st.look_max_scroll {
+        st.look_scroll = st.look_max_scroll;
+        invalidate_look(st);
+    }
+}
+
+/// Draws a `w x h` panel into an offscreen canvas with `draw` (which returns the texts to render
+/// on top) and copies it to `hdc_win` at (`x0`, `y0`).
+unsafe fn blit_panel(
+    hdc_win: *mut c_void,
+    x0: i32,
+    y0: i32,
+    w: i32,
+    h: i32,
+    dpi: i32,
+    draw: impl FnOnce(&mut Canvas) -> Vec<PanelText>,
+) {
+    let hdc_mem = CreateCompatibleDC(hdc_win);
+    if hdc_mem.is_null() {
+        return;
+    }
+    let bmi = BitmapInfo {
+        bmi_header: BitmapInfoHeader {
+            bi_size: size_of::<BitmapInfoHeader>() as u32,
+            bi_width: w,
+            bi_height: -h,
+            bi_planes: 1,
+            bi_bit_count: 32,
+            bi_compression: BI_RGB,
+            bi_size_image: 0,
+            bi_x_pels_per_meter: 0,
+            bi_y_pels_per_meter: 0,
+            bi_clr_used: 0,
+            bi_clr_important: 0,
+        },
+        bmi_colors: [0],
+    };
+    let mut bits: *mut u32 = ptr::null_mut();
+    let h_bm = CreateDIBSection(hdc_mem, &bmi, DIB_RGB_COLORS, &mut bits, ptr::null_mut(), 0);
+    if h_bm.is_null() || bits.is_null() {
+        DeleteDC(hdc_mem);
+        return;
+    }
+    let old_bm = SelectObject(hdc_mem, h_bm);
+    let mut canvas = Canvas {
+        pixels: std::slice::from_raw_parts_mut(bits, (w * h) as usize),
+        width: w,
+        height: h,
+        clip_top: 0,
+        clip_bottom: h,
+    };
+    let texts = draw(&mut canvas);
+
+    GdiFlush();
+    SetBkMode(hdc_mem, TRANSPARENT);
+    let mut fonts: Vec<(Font, *mut c_void)> = Vec::new();
+    for t in &texts {
+        let font = match fonts.iter().find(|(f, _)| *f == t.font) {
+            Some((_, h)) => *h,
+            None => {
+                let face = wstr(t.font.face);
+                let h = CreateFontW(-scale_dpi(t.font.px, dpi), 0, 0, 0, t.font.weight, 0, 0, 0, 1, 0, 0, CLEARTYPE_QUALITY, 0, face.as_ptr());
+                fonts.push((t.font, h));
+                h
+            }
+        };
+        let prev = SelectObject(hdc_mem, font);
+        SetTextColor(hdc_mem, rgb_to_colorref(t.color));
+        let ws = wstr(&t.text);
+        let mut rc = t.rect;
+        DrawTextW(hdc_mem, ws.as_ptr(), (ws.len() - 1) as i32, &mut rc, t.flags | DT_NOPREFIX);
+        SelectObject(hdc_mem, prev);
+    }
+    for (_, f) in fonts {
+        if !f.is_null() {
+            DeleteObject(f);
+        }
+    }
+    BitBlt(hdc_win, x0, y0, w, h, hdc_mem, 0, 0, SRCCOPY);
+    SelectObject(hdc_mem, old_bm);
+    DeleteObject(h_bm);
+    DeleteDC(hdc_mem);
 }
 
 unsafe fn handle_key(st: &mut PlayerWin, vk: usize) -> bool {
@@ -427,6 +1088,7 @@ unsafe fn click(st: &mut PlayerWin, x: i32, y: i32) {
             apply_volume(st);
             save_volume(st);
         }
+        Some(Part::Look) => toggle_look_bar(st),
         Some(Part::Seek) => {
             st.drag = Some(Drag::Seek);
             SetCapture(st.hwnd);
@@ -451,129 +1113,79 @@ unsafe fn paint_bar(st: &mut PlayerWin, hdc_win: *mut c_void, client_w: i32, cli
     if bar_h <= 0 {
         return;
     }
-    let hdc_mem = CreateCompatibleDC(hdc_win);
-    if hdc_mem.is_null() {
-        return;
-    }
-    let bmi = BitmapInfo {
-        bmi_header: BitmapInfoHeader {
-            bi_size: size_of::<BitmapInfoHeader>() as u32,
-            bi_width: w,
-            bi_height: -bar_h,
-            bi_planes: 1,
-            bi_bit_count: 32,
-            bi_compression: BI_RGB,
-            bi_size_image: 0,
-            bi_x_pels_per_meter: 0,
-            bi_y_pels_per_meter: 0,
-            bi_clr_used: 0,
-            bi_clr_important: 0,
-        },
-        bmi_colors: [0],
-    };
-    let mut bits: *mut u32 = ptr::null_mut();
-    let h_bm = CreateDIBSection(hdc_mem, &bmi, DIB_RGB_COLORS, &mut bits, ptr::null_mut(), 0);
-    if h_bm.is_null() || bits.is_null() {
-        DeleteDC(hdc_mem);
-        return;
-    }
-    let old_bm = SelectObject(hdc_mem, h_bm);
-    let mut canvas = Canvas {
-        pixels: std::slice::from_raw_parts_mut(bits, (w * bar_h) as usize),
-        width: w,
-        height: bar_h,
-        clip_top: 0,
-        clip_bottom: bar_h,
-    };
-    canvas.clear(COL_FOOTER_BG);
-    canvas.fill_rect(0, 0, w, 1, COL_DIVIDER);
-
-    // Text is drawn after the shapes; icon glyphs come from Segoe MDL2 Assets (Windows 10+).
-    let mut texts: Vec<BarText> = Vec::new();
     let mut parts: Vec<(Part, Rect)> = Vec::new();
+    blit_panel(hdc_win, 0, y0, w, bar_h, dpi, |canvas| {
+        canvas.clear(COL_FOOTER_BG);
+        canvas.fill_rect(0, 0, w, 1, COL_DIVIDER);
 
-    let e = &st.player.engine;
-    let n = e.frame_count().max(1);
-    let pos = e.position();
-    let fps = e.fps();
-    let playing = e.is_playing();
-    let looping = e.is_looping();
-    let dropped = st.player.stats().dropped;
+        // Text is drawn after the shapes; icon glyphs come from Segoe MDL2 Assets (Windows 10+).
+        let mut texts: Vec<BarText> = Vec::new();
 
-    let pad = scale_dpi(10, dpi);
-    let btn = scale_dpi(30, dpi);
-    let hover = st.hover;
-    let button = |canvas: &mut Canvas,
-                      texts: &mut Vec<BarText>,
-                      parts: &mut Vec<(Part, Rect)>,
-                      part: Part,
-                      x: i32,
-                      glyph: char,
-                      active: bool|
-     -> Rect {
-        bar_button(canvas, texts, parts, BarButton { part, x, glyph, active, hover: hover == Some(part) }, btn, bar_h, dpi)
-    };
+        let e = &st.player.engine;
+        let n = e.frame_count().max(1);
+        let pos = e.position();
+        let fps = e.fps();
+        let playing = e.is_playing();
+        let looping = e.is_looping();
+        let dropped = st.player.stats().dropped;
 
-    // Left: play / pause.
-    let play_r = button(&mut canvas, &mut texts, &mut parts, Part::Play, pad, if playing { '\u{E769}' } else { '\u{E768}' }, false);
+        let pad = scale_dpi(10, dpi);
+        let btn = scale_dpi(30, dpi);
+        let hover = st.hover;
+        let button = |canvas: &mut Canvas,
+                          texts: &mut Vec<BarText>,
+                          parts: &mut Vec<(Part, Rect)>,
+                          part: Part,
+                          x: i32,
+                          glyph: char,
+                          active: bool|
+         -> Rect {
+            bar_button(canvas, texts, parts, BarButton { part, x, glyph, active, hover: hover == Some(part) }, btn, bar_h, dpi)
+        };
 
-    // Right side, laid out from the right edge.
-    let mut right = w - pad;
-    let loop_r = button(&mut canvas, &mut texts, &mut parts, Part::Loop, right - btn, '\u{E8EE}', looping);
-    right = loop_r.left - scale_dpi(8, dpi);
-    if st.has_audio {
-        let vol_w = scale_dpi(80, dpi);
-        let vol_r = Rect { left: right - vol_w, top: 0, right, bottom: bar_h };
-        draw_slider(&mut canvas, vol_r, if st.muted { 0.0 } else { st.volume as f64 }, st.muted, dpi);
-        parts.push((Part::Volume, vol_r));
-        right = vol_r.left - scale_dpi(6, dpi);
-        let silent = st.muted || st.volume == 0.0;
-        let mute_r = button(&mut canvas, &mut texts, &mut parts, Part::Mute, right - btn, if silent { '\u{E74F}' } else { '\u{E767}' }, false);
-        right = mute_r.left - scale_dpi(10, dpi);
-    }
+        // Left: play / pause.
+        let play_r = button(canvas, &mut texts, &mut parts, Part::Play, pad, if playing { '\u{E769}' } else { '\u{E768}' }, false);
 
-    let info_w = scale_dpi(if dropped > 0 { 300 } else { 220 }, dpi);
-    let info_r = Rect { left: (right - info_w).max(play_r.right + pad), top: 0, right, bottom: bar_h };
-    let mut info = format!("{}  {}/{}  {:.2} fps", timecode(pos, fps), pos.round() as usize + 1, n, fps);
-    if dropped > 0 {
-        info.push_str(&format!("  dropped {dropped}"));
-    }
-    texts.push((info, info_r, if dropped > 0 { COL_AMBER_TEXT } else { COL_TEXT_SECONDARY }, false, DT_RIGHT | DT_VCENTER | DT_SINGLELINE));
-
-    // Middle: seek slider.
-    let seek_r = Rect { left: play_r.right + pad, top: 0, right: info_r.left - pad, bottom: bar_h };
-    if seek_r.right - seek_r.left > scale_dpi(40, dpi) {
-        let frac = if n > 1 { pos / (n - 1) as f64 } else { 0.0 };
-        draw_slider(&mut canvas, seek_r, frac, false, dpi);
-        parts.push((Part::Seek, seek_r));
-    }
-    st.parts = parts;
-
-    GdiFlush();
-    let mk_font = |px: i32, weight: i32, face: &str| {
-        let f = wstr(face);
-        CreateFontW(-scale_dpi(px, dpi), 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, CLEARTYPE_QUALITY, 0, f.as_ptr())
-    };
-    let f_text = mk_font(12, 400, "Consolas");
-    let f_icon = mk_font(14, 400, "Segoe MDL2 Assets");
-    SetBkMode(hdc_mem, TRANSPARENT);
-    for (text, rect, color, icon, flags) in &texts {
-        let prev = SelectObject(hdc_mem, if *icon { f_icon } else { f_text });
-        SetTextColor(hdc_mem, rgb_to_colorref(*color));
-        let ws = wstr(text);
-        let mut rc = *rect;
-        DrawTextW(hdc_mem, ws.as_ptr(), (ws.len() - 1) as i32, &mut rc, flags | DT_NOPREFIX);
-        SelectObject(hdc_mem, prev);
-    }
-    for f in [f_text, f_icon] {
-        if !f.is_null() {
-            DeleteObject(f);
+        // Right side, laid out from the right edge.
+        let mut right = w - pad;
+        let look_r = button(canvas, &mut texts, &mut parts, Part::Look, right - btn, '\u{E9E9}', st.show_look || !st.look.is_neutral());
+        right = look_r.left - scale_dpi(6, dpi);
+        let loop_r = button(canvas, &mut texts, &mut parts, Part::Loop, right - btn, '\u{E8EE}', looping);
+        right = loop_r.left - scale_dpi(8, dpi);
+        if st.has_audio {
+            let vol_w = scale_dpi(80, dpi);
+            let vol_r = Rect { left: right - vol_w, top: 0, right, bottom: bar_h };
+            draw_slider(canvas, vol_r, if st.muted { 0.0 } else { st.volume as f64 }, st.muted, dpi);
+            parts.push((Part::Volume, vol_r));
+            right = vol_r.left - scale_dpi(6, dpi);
+            let silent = st.muted || st.volume == 0.0;
+            let mute_r = button(canvas, &mut texts, &mut parts, Part::Mute, right - btn, if silent { '\u{E74F}' } else { '\u{E767}' }, false);
+            right = mute_r.left - scale_dpi(10, dpi);
         }
-    }
-    BitBlt(hdc_win, 0, y0, w, bar_h, hdc_mem, 0, 0, SRCCOPY);
-    SelectObject(hdc_mem, old_bm);
-    DeleteObject(h_bm);
-    DeleteDC(hdc_mem);
+
+        let info_w = scale_dpi(if dropped > 0 { 300 } else { 220 }, dpi);
+        let info_r = Rect { left: (right - info_w).max(play_r.right + pad), top: 0, right, bottom: bar_h };
+        let mut info = format!("{}  {}/{}  {:.2} fps", timecode(pos, fps), pos.round() as usize + 1, n, fps);
+        if dropped > 0 {
+            info.push_str(&format!("  dropped {dropped}"));
+        }
+        texts.push((info, info_r, if dropped > 0 { COL_AMBER_TEXT } else { COL_TEXT_SECONDARY }, false, DT_RIGHT | DT_VCENTER | DT_SINGLELINE));
+
+        // Middle: seek slider.
+        let seek_r = Rect { left: play_r.right + pad, top: 0, right: info_r.left - pad, bottom: bar_h };
+        if seek_r.right - seek_r.left > scale_dpi(40, dpi) {
+            let frac = if n > 1 { pos / (n - 1) as f64 } else { 0.0 };
+            draw_slider(canvas, seek_r, frac, false, dpi);
+            parts.push((Part::Seek, seek_r));
+        }
+        let text_font = Font { px: 12, weight: 400, face: "Consolas" };
+        let icon_font = Font { px: 14, weight: 400, face: "Segoe MDL2 Assets" };
+        texts
+            .into_iter()
+            .map(|(text, rect, color, icon, flags)| PanelText { text, rect, color, font: if icon { icon_font } else { text_font }, flags })
+            .collect()
+    });
+    st.parts = parts;
 }
 
 /// Text to draw on the bar: string, rectangle, colour, icon font?, DrawText flags.
@@ -630,6 +1242,7 @@ unsafe fn destroy_state(hwnd: *mut c_void) {
     }
     SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
     let mut st = Box::from_raw(p);
+    flush_dng(&mut st);
     st.pacer_stop.store(true, Ordering::Relaxed);
     if let Some(h) = st.pacer.take() {
         let _ = h.join();
@@ -676,7 +1289,9 @@ unsafe extern "system" fn player_proc(hwnd: *mut c_void, msg: u32, w_param: usiz
             if let Some(st) = win_state(hwnd) {
                 let mut rc = Rect::default();
                 GetClientRect(hwnd, &mut rc);
-                paint_bar(st, hdc, rc.right - rc.left, rc.bottom - rc.top);
+                let (cw, ch) = (rc.right - rc.left, rc.bottom - rc.top);
+                paint_look(st, hdc, cw, ch);
+                paint_bar(st, hdc, cw - side_w(st), ch);
             }
             EndPaint(hwnd, &ps);
             0
@@ -693,12 +1308,28 @@ unsafe extern "system" fn player_proc(hwnd: *mut c_void, msg: u32, w_param: usiz
             }
             DefWindowProcW(hwnd, msg, w_param, l_param)
         }
-        WM_LBUTTONDOWN => {
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
             if let Some(st) = win_state(hwnd) {
                 let (x, y) = lparam_xy(l_param);
                 let mut rc = Rect::default();
                 GetClientRect(hwnd, &mut rc);
-                click(st, x, y - (rc.bottom - scale_dpi(BAR_H, st.dpi)));
+                let bar_top = rc.bottom - scale_dpi(BAR_H, st.dpi);
+                if st.show_look && x >= st.side_x {
+                    look_click(st, x - st.side_x, y, msg == WM_LBUTTONDBLCLK);
+                } else if y >= bar_top {
+                    click(st, x, y - bar_top);
+                }
+            }
+            0
+        }
+        WM_MOUSEWHEEL_MSG => {
+            if let Some(st) = win_state(hwnd) {
+                let mut pt = Point { x: 0, y: 0 };
+                GetCursorPos(&mut pt);
+                ScreenToClient(hwnd, &mut pt);
+                if st.show_look && pt.x >= st.side_x {
+                    scroll_look(st, ((w_param >> 16) as i16) as i32);
+                }
             }
             0
         }
@@ -710,10 +1341,16 @@ unsafe extern "system" fn player_proc(hwnd: *mut c_void, msg: u32, w_param: usiz
                 } else {
                     let mut rc = Rect::default();
                     GetClientRect(hwnd, &mut rc);
-                    let hover = part_at(st, x, y - (rc.bottom - scale_dpi(BAR_H, st.dpi)));
+                    let in_side = st.show_look && x >= st.side_x;
+                    let hover = if in_side { None } else { part_at(st, x, y - (rc.bottom - scale_dpi(BAR_H, st.dpi))) };
+                    let look_hover = if in_side { look_part_at(st, x - st.side_x, y) } else { None };
                     if hover != st.hover {
                         st.hover = hover;
                         invalidate_bar(st);
+                    }
+                    if look_hover != st.look_hover {
+                        st.look_hover = look_hover;
+                        invalidate_look(st);
                     }
                 }
             }
@@ -724,6 +1361,7 @@ unsafe extern "system" fn player_proc(hwnd: *mut c_void, msg: u32, w_param: usiz
                 if st.drag.take() == Some(Drag::Volume) {
                     save_volume(st);
                 }
+                flush_dng(st);
                 if GetCapture() == hwnd {
                     ReleaseCapture();
                 }
@@ -735,6 +1373,7 @@ unsafe extern "system" fn player_proc(hwnd: *mut c_void, msg: u32, w_param: usiz
                 if st.drag.take() == Some(Drag::Volume) {
                     save_volume(st);
                 }
+                flush_dng(st);
             }
             0
         }
@@ -786,6 +1425,30 @@ mod tests {
         assert_eq!(timecode(0.0, 24.0), "00:00:00:00");
         assert_eq!(timecode(49.0, 23.976), "00:00:02:01");
         assert_eq!(timecode(3600.0 * 25.0, 25.0), "01:00:00:00");
+    }
+
+    #[test]
+    fn look_slider_values_snap_to_their_step() {
+        assert_eq!(snap(-4.0, 4.0, 0.5, 0.1), 0.0);
+        assert_eq!(snap(-4.0, 4.0, 1.0, 0.1), 4.0);
+        assert_eq!(snap(2000.0, 12000.0, 0.351, 50.0), 5500.0);
+        assert!((frac_of(snap(-150.0, 150.0, 0.25, 1.0), -150.0, 150.0) - 0.25).abs() < 0.01);
+    }
+
+    #[test]
+    fn sidebar_sliders_round_trip() {
+        for a in [Adj::Exposure, Adj::Temp, Adj::Tint, Adj::Contrast] {
+            let (lo, hi) = a.range();
+            for v in [lo, (lo + hi) / 2.0, hi] {
+                let back = a.value_at(a.pos(v));
+                assert!((back - v).abs() <= a.step(), "{a:?} {v} -> {back}");
+            }
+        }
+        // Temperature is spaced in mired: 5000 K sits well right of the linear midpoint.
+        assert!(Adj::Temp.pos(5000.0) > 0.6);
+        assert_eq!(signed(0.0, 2), "0.00");
+        assert_eq!(signed(-12.0, 0), "\u{2212}12");
+        assert_eq!(signed(0.7, 2), "+0.70");
     }
 
     #[test]

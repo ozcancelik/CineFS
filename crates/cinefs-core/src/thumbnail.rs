@@ -236,7 +236,16 @@ pub fn render_frame_with_runtime(
         .get(idx)
         .and_then(|f| clip.dynamic_metas.get(f.meta_idx as usize))
         .or_else(|| clip.dynamic_metas.first());
-    let gains = meta.map(|m| [m.wb_gain_r, m.wb_gain_g, m.wb_gain_b]).unwrap_or([1.0; 3]);
+    let mut gains = meta.map(|m| [m.wb_gain_r, m.wb_gain_g, m.wb_gain_b]).unwrap_or([1.0; 3]);
+    // The clip list shows what the editing application gets: a look counts once it is written
+    // into the DNG metadata (exposure is folded into the white level).
+    let mut white = white;
+    if let Some(look) = rt.look.dng() {
+        if let Some(g) = look.white_balance.and_then(|(k, t)| crate::look::wb_gains(&clip.color_matrix1, k, t)) {
+            gains = g;
+        }
+        white = black + (white - black) / 2f32.powf(look.exposure_ev);
+    }
     Ok(render_from_bayer(
         &src,
         w,
