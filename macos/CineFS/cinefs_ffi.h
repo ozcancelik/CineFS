@@ -127,6 +127,7 @@ CineFsPlayer* cinefs_player_create(const CineFsMountHandle* handle, size_t clip_
 void cinefs_player_destroy(CineFsPlayer* p);
 void cinefs_player_resize(CineFsPlayer* p, uint32_t width, uint32_t height);
 uint32_t cinefs_player_tick(CineFsPlayer* p); /* 1 if a frame was drawn */
+uint32_t cinefs_player_has_picture(const CineFsPlayer* p); /* 1 once a decoded frame has been drawn */
 void cinefs_player_play(CineFsPlayer* p);
 void cinefs_player_pause(CineFsPlayer* p);
 void cinefs_player_toggle(CineFsPlayer* p);

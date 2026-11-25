@@ -5,9 +5,8 @@
 
 use crate::color_matrices::{is_valid_color_matrix, lookup_camera_profile, ILLUMINANT_D65};
 use crate::lj92::{inspect_lj92, Lj92HeaderInfo};
-use crate::{read_exact_at, Error, Result};
+use crate::{Error, Result};
 use std::collections::BTreeMap;
-use std::fs::File;
 use std::path::{Path, PathBuf};
 
 /// MLV `videoClass` compression flags.
@@ -207,7 +206,7 @@ pub struct MlvAudioInfo {
 pub struct MlvClip {
     pub base_name: String,
     pub chunk_paths: Vec<PathBuf>,
-    pub(crate) chunks: Vec<File>,
+    pub(crate) chunks: crate::fdpool::ChunkFiles,
     pub version_string: String,
     pub video_guid: u64,
     pub video_class: u16,
@@ -358,14 +357,11 @@ impl MlvClip {
             .to_string();
 
         let chunk_paths = discover_chunks(&primary_path);
-        let mut chunks = Vec::with_capacity(chunk_paths.len());
-        for p in &chunk_paths {
-            chunks.push(File::open(p)?);
-        }
+        let chunks = crate::fdpool::ChunkFiles::open(&chunk_paths)?;
 
         // Verify primary MLVI header (52 bytes) or MOTION header
         let mut mlvi = [0u8; 52];
-        read_exact_at(&chunks[0], &mut mlvi, 0)?;
+        chunks.read_exact_at(0, &mut mlvi, 0)?;
         if &mlvi[0..7] == b"MOTION " {
             drop(chunks);
             return crate::mcraw::open_mcraw_clip(&primary_path);
@@ -493,8 +489,7 @@ impl MlvClip {
         if dst.len() < len {
             return Err(Error::InvalidFormat("Destination buffer too small".into()));
         }
-        let file = &self.chunks[entry.chunk_idx as usize];
-        read_exact_at(file, &mut dst[..len], entry.payload_offset)?;
+        self.chunks.read_exact_at(entry.chunk_idx as usize, &mut dst[..len], entry.payload_offset)?;
         Ok(())
     }
 
@@ -515,9 +510,8 @@ impl MlvClip {
             return Ok(0);
         }
         let to_read = (payload_len - offset_in_payload).min(dst.len() as u64) as usize;
-        let file = &self.chunks[entry.chunk_idx as usize];
-        read_exact_at(
-            file,
+        self.chunks.read_exact_at(
+            entry.chunk_idx as usize,
             &mut dst[..to_read],
             entry.payload_offset + offset_in_payload,
         )?;
@@ -549,8 +543,7 @@ impl MlvClip {
             if take == 0 {
                 break;
             }
-            let file = &self.chunks[entry.chunk_idx as usize];
-            read_exact_at(file, &mut dst[..take], entry.payload_offset + in_block_off)?;
+            self.chunks.read_exact_at(entry.chunk_idx as usize, &mut dst[..take], entry.payload_offset + in_block_off)?;
             dst = &mut dst[take..];
             pcm_offset += take as u64;
             total_read += take;
@@ -568,12 +561,12 @@ impl MlvClip {
         let mut has_rawi_matrix = false;
 
         for chunk_idx in 0..self.chunks.len() {
-            let file_len = self.chunks[chunk_idx].metadata()?.len();
+            let file_len = self.chunks.file_len(chunk_idx)?;
             let mut offset = 0u64;
 
             while offset + 16 <= file_len {
                 let mut hdr = [0u8; 16];
-                if read_exact_at(&self.chunks[chunk_idx], &mut hdr, offset).is_err() {
+                if self.chunks.read_exact_at(chunk_idx, &mut hdr, offset).is_err() {
                     break;
                 }
                 let btype = String::from_utf8_lossy(&hdr[0..4]).to_string();
@@ -593,7 +586,7 @@ impl MlvClip {
                     b"VIDF" => {
                         if bsize >= 32 {
                             let mut vhdr = [0u8; 16];
-                            read_exact_at(&self.chunks[chunk_idx], &mut vhdr, offset + 16)?;
+                            self.chunks.read_exact_at(chunk_idx, &mut vhdr, offset + 16)?;
                             let frame_number = u32::from_le_bytes(vhdr[0..4].try_into().unwrap());
                             let frame_space = u32::from_le_bytes(vhdr[12..16].try_into().unwrap()) as u64;
                             let header_and_space = 32 + frame_space;
@@ -625,7 +618,7 @@ impl MlvClip {
                     b"AUDF" => {
                         if bsize >= 24 {
                             let mut ahdr = [0u8; 8];
-                            read_exact_at(&self.chunks[chunk_idx], &mut ahdr, offset + 16)?;
+                            self.chunks.read_exact_at(chunk_idx, &mut ahdr, offset + 16)?;
                             let frame_number = u32::from_le_bytes(ahdr[0..4].try_into().unwrap());
                             let frame_space = u32::from_le_bytes(ahdr[4..8].try_into().unwrap()) as u64;
                             let header_and_space = 24 + frame_space;
@@ -864,8 +857,7 @@ impl MlvClip {
             let first = &self.frames[0];
             let inspect_len = (first.payload_size as usize).min(512);
             let mut probe = vec![0u8; inspect_len];
-            let file = &self.chunks[first.chunk_idx as usize];
-            if read_exact_at(file, &mut probe, first.payload_offset).is_ok() {
+            if self.chunks.read_exact_at(first.chunk_idx as usize, &mut probe, first.payload_offset).is_ok() {
                 if let Ok(info) = inspect_lj92(&probe) {
                     self.lj92_info = Some(info);
                 }
@@ -904,7 +896,7 @@ impl MlvClip {
 
     fn read_block_vec(&self, chunk_idx: usize, offset: u64, size: usize) -> Result<Vec<u8>> {
         let mut buf = vec![0u8; size];
-        read_exact_at(&self.chunks[chunk_idx], &mut buf, offset)?;
+        self.chunks.read_exact_at(chunk_idx, &mut buf, offset)?;
         Ok(buf)
     }
 

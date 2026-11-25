@@ -433,8 +433,8 @@ pub fn open_mcraw_clip(primary_path: impl AsRef<Path>) -> Result<MlvClip> {
 
     let mut clip = MlvClip {
         base_name,
+        chunks: crate::fdpool::ChunkFiles::adopt(&primary_path, file),
         chunk_paths: vec![primary_path],
-        chunks: vec![file],
         version_string: String::from("MCRAW v3"),
         video_guid: 0,
         video_class: compression_type,

@@ -114,6 +114,12 @@ pub unsafe extern "C" fn cinefs_player_set_loop(p: *mut Player, on: u32) {
     }
 }
 
+/// 1 once a decoded frame has been drawn (the window can drop its loading indicator).
+#[no_mangle]
+pub unsafe extern "C" fn cinefs_player_has_picture(p: *const Player) -> u32 {
+    p.as_ref().map_or(0, |p| p.has_picture() as u32)
+}
+
 /// 1 if the clip has sound and an output device is open (the picture then follows the audio clock).
 #[no_mangle]
 pub unsafe extern "C" fn cinefs_player_has_audio(p: *const Player) -> u32 {

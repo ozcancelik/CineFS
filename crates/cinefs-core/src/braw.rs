@@ -991,8 +991,8 @@ pub fn open_braw_clip(primary_path: impl AsRef<Path>) -> Result<MlvClip> {
 
     Ok(MlvClip {
         base_name,
+        chunks: crate::fdpool::ChunkFiles::adopt(&primary_path, file),
         chunk_paths: vec![primary_path],
-        chunks: vec![file],
         version_string: format!("BRAW ({}) experimental", String::from_utf8_lossy(&fourcc)),
         video_guid: 0,
         video_class: 0,

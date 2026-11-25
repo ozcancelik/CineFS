@@ -105,6 +105,8 @@ pub struct Player {
     /// Conformed rate the engine runs at (polled each tick like the look).
     conform: Option<(u32, u32)>,
     dirty: bool,
+    /// A decoded frame has been drawn (until then the window shows a loading indicator).
+    has_picture: bool,
 }
 
 impl Player {
@@ -164,7 +166,7 @@ impl Player {
         }
         // A conformed clip plays slowed down (or sped up): its sound would not line up.
         engine.set_rate(fps, conform.is_none());
-        Ok(Self { gpu, surface, config, renderer, engine, audio, clip, look, conform, dirty: true })
+        Ok(Self { gpu, surface, config, renderer, engine, audio, clip, look, conform, dirty: true, has_picture: false })
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {
@@ -207,6 +209,9 @@ impl Player {
                 self.renderer.render(&view, self.config.width, self.config.height);
                 self.gpu.queue.present(t);
                 self.dirty = false;
+                if self.engine.stats().shown > 0 {
+                    self.has_picture = true;
+                }
                 true
             }
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
@@ -220,6 +225,11 @@ impl Player {
     /// Forces the next `tick` to draw (after the window was uncovered / restored).
     pub fn redraw(&mut self) {
         self.dirty = true;
+    }
+
+    /// `true` once a decoded frame has been presented.
+    pub fn has_picture(&self) -> bool {
+        self.has_picture
     }
 
     /// The clip this player shows (its look is set with [`MountedClip::set_look`]).

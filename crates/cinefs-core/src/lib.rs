@@ -10,6 +10,7 @@ pub mod cache;
 pub mod color_matrices;
 pub mod dng;
 pub mod dual_iso;
+pub(crate) mod fdpool;
 pub mod ffi;
 pub mod focus_fix;
 pub mod focus_maps;

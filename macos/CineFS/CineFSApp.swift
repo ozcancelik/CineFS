@@ -617,8 +617,37 @@ final class PlayerController: ObservableObject {
         self.title = title
     }
 
+    /// True until the first decoded frame is on screen.
+    @Published var loading = true
+    /// Shown only when loading takes noticeably long, so quick opens don't flash a spinner.
+    @Published var showSpinner = false
+    private var attached = false
+    private var closed = false
+
+    /// Called while the window is being built. Creating the GPU player (device, shaders, audio
+    /// output) blocks the main thread, so it waits one runloop turn: the window appears at the
+    /// click and the delay shows up as a spinner inside it instead of a dead click.
     func attach(view: NSView) {
-        guard player == nil, let item else { return }
+        guard !attached else { return }
+        attached = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+            guard let self, self.loading, self.error == nil else { return }
+            self.showSpinner = true
+        }
+        DispatchQueue.main.async { [weak self, weak view] in
+            guard let self, let view else { return }
+            CATransaction.flush() // put the empty window on screen before blocking
+            self.start(view: view)
+        }
+    }
+
+    private func finishLoading() {
+        loading = false
+        showSpinner = false
+    }
+
+    private func start(view: NSView) {
+        guard !closed, player == nil, let item else { return }
         var err: UnsafeMutablePointer<CChar>? = nil
         let (w, h) = pendingSize
         player = cinefs_player_create(item.handle, clipIndex, Unmanaged.passUnretained(view).toOpaque(), w, h, &err)
@@ -629,6 +658,7 @@ final class PlayerController: ObservableObject {
             } else {
                 error = "Could not start the GPU player."
             }
+            finishLoading()
             return
         }
         cinefs_player_set_loop(player, 1)
@@ -642,6 +672,7 @@ final class PlayerController: ObservableObject {
             MainActor.assumeIsolated {
                 guard let self, let p = self.player else { return }
                 _ = cinefs_player_tick(p)
+                if self.loading, cinefs_player_has_picture(p) != 0 { self.finishLoading() }
             }
         }
         RunLoop.main.add(t, forMode: .common)
@@ -719,6 +750,7 @@ final class PlayerController: ObservableObject {
 
     /// Stops the timers and frees the GPU player (safe to call twice).
     func shutdown() {
+        closed = true
         timer?.invalidate(); timer = nil
         statusTimer?.invalidate(); statusTimer = nil
         if let p = player {
@@ -747,6 +779,13 @@ struct PlayerScreen: View {
             ZStack {
                 Color.black
                 PlayerSurface(controller: c)
+                if c.showSpinner {
+                    ProgressView()
+                        .controlSize(.large)
+                        .colorScheme(.dark)
+                        .allowsHitTesting(false)
+                        .transition(.opacity)
+                }
                 if let err = c.error {
                     Text(err).foregroundStyle(.red).padding()
                 }
