@@ -3,8 +3,10 @@
 use crate::audio::AudioOutput;
 use crate::engine::{Engine, FrameProvider, Stats};
 use crate::gpu::{FrameFormat, Gpu, Grade, Renderer};
+use crate::still::{self, StillFormat};
 use cinefs_core::vfs::MountedClip;
-use std::sync::Arc;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 /// Decodes frames of a mounted clip with focus-pixel correction (the stretch is done by the viewport).
 pub struct ClipProvider {
@@ -107,6 +109,8 @@ pub struct Player {
     dirty: bool,
     /// A decoded frame has been drawn (until then the window shows a loading indicator).
     has_picture: bool,
+    /// Index of the frame currently on the GPU (what the window shows).
+    shown_frame: Option<usize>,
 }
 
 impl Player {
@@ -166,7 +170,7 @@ impl Player {
         }
         // A conformed clip plays slowed down (or sped up): its sound would not line up.
         engine.set_rate(fps, conform.is_none());
-        Ok(Self { gpu, surface, config, renderer, engine, audio, clip, look, conform, dirty: true, has_picture: false })
+        Ok(Self { gpu, surface, config, renderer, engine, audio, clip, look, conform, dirty: true, has_picture: false, shown_frame: None })
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {
@@ -196,8 +200,9 @@ impl Player {
             self.conform = rt.conform;
             self.engine.set_rate(self.clip.playback_fps(), rt.conform.is_none());
         }
-        if let Some((_, frame)) = self.engine.next_frame() {
+        if let Some((index, frame)) = self.engine.next_frame() {
             self.renderer.upload(&frame);
+            self.shown_frame = Some(index);
             self.dirty = true;
         }
         if !self.dirty {
@@ -251,5 +256,40 @@ impl Player {
 
     pub fn stats(&self) -> Stats {
         self.engine.stats()
+    }
+
+    /// The frame on screen (the transport position until the first frame is drawn).
+    pub fn shown_frame(&self) -> usize {
+        let last = self.engine.frame_count().saturating_sub(1);
+        self.shown_frame.unwrap_or_else(|| self.engine.position().max(0.0).round() as usize).min(last)
+    }
+
+    /// Exports the frame on screen as a still image on a background thread (decoded again at full
+    /// resolution and rendered with the clip's current look, on this player's GPU device).
+    /// `done` runs on that thread with the image size or an error.
+    pub fn export_still<F>(&self, path: PathBuf, format: StillFormat, done: F)
+    where
+        F: FnOnce(Result<(u32, u32), String>) + Send + 'static,
+    {
+        let (gpu, clip, frame) = (self.gpu.clone(), Arc::clone(&self.clip), self.shown_frame());
+        // `done` must run exactly once, also when the thread cannot be started.
+        let slot = Arc::new(Mutex::new(Some(done)));
+        let thread_slot = Arc::clone(&slot);
+        let spawned = std::thread::Builder::new().name("cinefs-still".into()).spawn(move || {
+            let result = still::export_still(&gpu, &clip, frame, &path, format);
+            if let Err(e) = &result {
+                crate::log_warn(&format!("still: '{}' frame {frame}: {e}", clip.folder_name));
+            }
+            if let Some(done) = thread_slot.lock().ok().and_then(|mut d| d.take()) {
+                done(result);
+            }
+        });
+        if let Err(e) = spawned {
+            let msg = format!("could not start the export thread: {e}");
+            if let Some(done) = slot.lock().ok().and_then(|mut d| d.take()) {
+                done(Err(msg.clone()));
+            }
+            crate::log_warn(&format!("still: {msg}"));
+        }
     }
 }

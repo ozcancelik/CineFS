@@ -612,3 +612,97 @@ pub unsafe extern "C" fn cinefs_mount_refresh_conform(handle: *const CineFsMount
     let Some(h) = handle.as_ref() else { return 0 };
     h.vfs.refresh_conform().len() as u32
 }
+
+/// Handle of a running CinemaDNG export ([`cinefs_export_start`]).
+pub struct CineFsExportJob {
+    job: crate::export::ExportJob,
+}
+
+/// Export event callback: `(ctx, event, clip, clips, done, total, text)`.
+///
+/// Events: `0` = clip started (`text` = folder name), `1` = progress (`done` / `total` bytes of
+/// the current clip), `2` = clip done (`text` = written folder), `3` = clip failed (`text` =
+/// reason), `4` = finished (`done` = clips exported, `total` = clips failed, `text` =
+/// `"cancelled"` or empty). `4` is always the last call, so `ctx` may be released there.
+/// Called from background threads, never concurrently; `text` is only valid during the call.
+pub type CineFsExportEventFn = unsafe extern "C" fn(
+    ctx: *mut std::ffi::c_void,
+    event: u32,
+    clip: usize,
+    clips: usize,
+    done: u64,
+    total: u64,
+    text: *const c_char,
+);
+
+struct SendCtx(*mut std::ffi::c_void);
+// SAFETY: the caller guarantees `ctx` may be used from the export thread until event 4.
+unsafe impl Send for SendCtx {}
+
+/// Starts exporting clips `clip_indices[..count]` of `handle` as CinemaDNG folders into
+/// `out_root` on a background thread. `mode`: `0` = same as the mount (byte-identical to what the
+/// editing application reads), otherwise as in [`cinefs_mount`] (`3` = uncompressed 16-bit).
+/// Returns `NULL` (and calls nothing) on bad arguments. Free the job with [`cinefs_export_free`].
+#[no_mangle]
+pub unsafe extern "C" fn cinefs_export_start(
+    handle: *const CineFsMountHandle,
+    clip_indices: *const usize,
+    count: usize,
+    out_root: *const c_char,
+    mode: u32,
+    callback: CineFsExportEventFn,
+    ctx: *mut std::ffi::c_void,
+) -> *mut CineFsExportJob {
+    let Some(h) = handle.as_ref() else { return ptr::null_mut() };
+    if clip_indices.is_null() || count == 0 || out_root.is_null() {
+        return ptr::null_mut();
+    }
+    let Ok(root) = CStr::from_ptr(out_root).to_str() else { return ptr::null_mut() };
+    let indices = std::slice::from_raw_parts(clip_indices, count);
+    let items = h.vfs.export_items(indices);
+    if items.is_empty() {
+        return ptr::null_mut();
+    }
+    crate::log::write("INFO", &format!("export: {} clip(s) -> '{root}' (mode {mode})", items.len()));
+    let mode = (mode != 0).then(|| mode_from_u32(mode));
+    let ctx = SendCtx(ctx);
+    let job = crate::export::ExportJob::start(items, PathBuf::from(root), mode, move |e| {
+        use crate::export::ExportEvent as E;
+        let ctx = &ctx;
+        let call = |event: u32, clip: usize, clips: usize, done: u64, total: u64, text: &str| {
+            let c = CString::new(text.replace('\0', "")).unwrap_or_default();
+            callback(ctx.0, event, clip, clips, done, total, c.as_ptr());
+        };
+        match e {
+            E::ClipStarted { index, count, name } => call(0, index, count, 0, 0, name),
+            E::Progress { index, count, progress } => {
+                call(1, index, count, progress.bytes_done, progress.bytes_total, "")
+            }
+            E::ClipDone { index, count, report } => {
+                call(2, index, count, report.bytes, report.bytes, &report.out_dir.to_string_lossy())
+            }
+            E::ClipFailed { index, count, error } => call(3, index, count, 0, 0, &error.to_string()),
+            E::Finished { exported, failed, cancelled } => {
+                call(4, 0, 0, exported as u64, failed as u64, if cancelled { "cancelled" } else { "" })
+            }
+        }
+    });
+    Box::into_raw(Box::new(CineFsExportJob { job }))
+}
+
+/// Asks a running export to stop; the partial clip folder is removed and event `4` follows.
+#[no_mangle]
+pub unsafe extern "C" fn cinefs_export_cancel(job: *const CineFsExportJob) {
+    if let Some(j) = job.as_ref() {
+        j.job.cancel();
+    }
+}
+
+/// Frees the job handle. Does not stop the export (call [`cinefs_export_cancel`] first for that);
+/// the callback keeps firing until event `4`.
+#[no_mangle]
+pub unsafe extern "C" fn cinefs_export_free(job: *mut CineFsExportJob) {
+    if !job.is_null() {
+        drop(Box::from_raw(job));
+    }
+}

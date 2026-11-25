@@ -54,6 +54,7 @@ mod win_gui {
     use std::sync::Mutex;
     use crate::shell::*;
 
+    mod export_ui;
     mod player_win;
     mod thumbs;
 
@@ -142,6 +143,7 @@ mod win_gui {
     const DT_WORDBREAK: u32 = 0x0010;
     const DT_NOPREFIX: u32 = 0x0800;
     const DT_END_ELLIPSIS: u32 = 0x8000;
+    const DT_PATH_ELLIPSIS: u32 = 0x4000;
 
     // Tray & Mode Menu IDs
     const ID_TRAY_SHOW: usize = 201;
@@ -1399,6 +1401,12 @@ mod win_gui {
         CardExplorer(usize),
         CardResolve(usize),
         CardUnmount(usize),
+        /// "Export All…" on a mount card: asks for the format, then the destination folder.
+        CardExport(usize),
+        /// Export card buttons (by export id).
+        ExportCancel(u64),
+        ExportOpen(u64),
+        ExportClose(u64),
         ClipExplorer(usize, usize),
         /// Import only this clip into the Resolve Media Pool (icon at the end of the row).
         ClipResolve(usize, usize),
@@ -1450,6 +1458,8 @@ mod win_gui {
         mounts: Vec<WinMountEntry>,
         /// Mount requests that are queued or being indexed, newest first (shown above the mounts).
         pending: Vec<PendingMount>,
+        /// CinemaDNG exports, running and finished, newest first (shown above everything else).
+        exports: Vec<export_ui::ExportCard>,
         scroll_y: i32,
         max_scroll_y: i32,
         hit_boxes: Vec<HitBox>,
@@ -3581,7 +3591,7 @@ mod win_gui {
         }
 
         // 3. Main Content Area (Empty Drop Zone vs Scrollable Mount Cards)
-        if st.mounts.is_empty() && st.pending.is_empty() {
+        if st.mounts.is_empty() && st.pending.is_empty() && st.exports.is_empty() {
             st.max_scroll_y = 0;
             st.scroll_y = 0;
             let margin = scale_dpi(18, dpi);
@@ -3695,6 +3705,9 @@ mod win_gui {
             let card_pad = scale_dpi(12, dpi);
 
             let mut total_h = scale_dpi(16, dpi);
+            for e in &st.exports {
+                total_h += export_ui::card_height(e, dpi) + card_gap;
+            }
             for p in &st.pending {
                 total_h += pending_card_height(p, dpi) + card_gap;
             }
@@ -3714,6 +3727,14 @@ mod win_gui {
             let list_hit_start = st.hit_boxes.len();
 
             let mut cur_y = content_top + scale_dpi(14, dpi) - st.scroll_y;
+            // Exports first: they are what the user just started.
+            for e_idx in 0..st.exports.len() {
+                let eh = export_ui::card_height(&st.exports[e_idx], dpi);
+                if cur_y + eh >= content_top && cur_y <= content_bottom {
+                    export_ui::render_card(st, e_idx, canvas, text_cmds, pad_x, cur_y, w - pad_x * 2, dpi);
+                }
+                cur_y += eh + card_gap;
+            }
             // Requests being indexed / queued, above the finished mounts.
             for p in &st.pending {
                 let ph = pending_card_height(p, dpi);
@@ -3800,6 +3821,23 @@ mod win_gui {
                         right: res_rc.left - b_gap,
                         bottom: act_y + act_h,
                     };
+                    let dng_w = scale_dpi(96, dpi);
+                    let dng_rc = Rect {
+                        left: exp_rc.left - b_gap - dng_w,
+                        top: act_y,
+                        right: exp_rc.left - b_gap,
+                        bottom: act_y + act_h,
+                    };
+                    render_button(
+                        st,
+                        canvas,
+                        text_cmds,
+                        dng_rc,
+                        "Export All…",
+                        HitAction::CardExport(m_idx),
+                        BtnStyle::Secondary,
+                        dpi,
+                    );
 
                     render_button(
                         st,
@@ -3843,7 +3881,7 @@ mod win_gui {
                         st.mounts[m_idx].index_time_ms
                     );
                     let text_left = drv_x + drv_w + scale_dpi(12, dpi);
-                    let text_right = exp_rc.left - scale_dpi(10, dpi);
+                    let text_right = dng_rc.left - scale_dpi(10, dpi);
 
                     text_cmds.push(TextDrawCmd {
                         text: src_name,
@@ -4588,6 +4626,23 @@ mod win_gui {
             }
             HitAction::CardResolve(m_idx) => import_to_resolve(hwnd, Some(m_idx), None),
             HitAction::CardUnmount(m_idx) => unmount_at_index(hwnd, m_idx),
+            HitAction::CardExport(m_idx) => {
+                let rect = APP_STATE.lock().ok().and_then(|g| {
+                    g.as_ref().and_then(|st| {
+                        st.hit_boxes.iter().find(|h| h.action == HitAction::CardExport(m_idx)).map(|h| h.rect)
+                    })
+                });
+                if let Some(rc) = rect {
+                    let mut pt = Point { x: rc.left, y: rc.bottom + 2 };
+                    ClientToScreen(hwnd, &mut pt);
+                    if let Some(mode) = export_ui::choose_mode_popup(hwnd, pt, true) {
+                        export_ui::start_export(hwnd, m_idx, None, mode);
+                    }
+                }
+            }
+            HitAction::ExportCancel(id) => export_ui::cancel_export(hwnd, id),
+            HitAction::ExportOpen(id) => export_ui::open_export(id),
+            HitAction::ExportClose(id) => export_ui::close_export(hwnd, id),
             HitAction::ClipExplorer(m_idx, c_idx) => {
                 let path_opt = {
                     let Ok(guard) = APP_STATE.lock() else {
@@ -4859,6 +4914,7 @@ mod win_gui {
                     status_message: None,
                     mounts: Vec::new(),
                     pending: Vec::new(),
+                    exports: Vec::new(),
                     scroll_y: 0,
                     max_scroll_y: 0,
                     hit_boxes: Vec::new(),
@@ -5076,6 +5132,28 @@ mod win_gui {
                 InvalidateRect(hwnd, ptr::null(), 0);
                 if let Some(act) = triggered {
                     dispatch_hit_action(hwnd, act);
+                }
+                0
+            }
+
+            WM_RBUTTONUP => {
+                let mx = (l_param as i16) as i32;
+                let my = ((l_param >> 16) as i16) as i32;
+                // Any part of a clip row that has a hit box (name, preview, mode, fps, Resolve icon).
+                let clip = APP_STATE.lock().ok().and_then(|g| {
+                    g.as_ref().and_then(|st| {
+                        st.hit_boxes.iter().rev().filter(|h| h.contains(mx, my)).find_map(|h| match h.action {
+                            HitAction::ClipExplorer(m, c)
+                            | HitAction::ClipThumb(m, c)
+                            | HitAction::ClipSettings(m, c)
+                            | HitAction::ClipFps(m, c)
+                            | HitAction::ClipResolve(m, c) => Some((m, c)),
+                            _ => None,
+                        })
+                    })
+                });
+                if let Some((m, c)) = clip {
+                    export_ui::show_clip_context_menu(hwnd, m, c);
                 }
                 0
             }

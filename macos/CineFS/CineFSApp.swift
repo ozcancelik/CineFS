@@ -516,11 +516,11 @@ struct PlayerSurface: NSViewRepresentable {
 
 @MainActor
 final class PlayerController: ObservableObject {
-    private weak var item: ActiveMountItem?
-    private let clipIndex: Int
+    private(set) weak var item: ActiveMountItem?
+    let clipIndex: Int
     private let startFrame: Int
     let title: String
-    private var player: OpaquePointer?
+    private(set) var player: OpaquePointer?
     private var timer: Timer?
     private var statusTimer: Timer?
     private var pendingSize: (UInt32, UInt32) = (1, 1)
@@ -536,6 +536,9 @@ final class PlayerController: ObservableObject {
     /// The clip has sound (it may still be off while the clip is conformed).
     @Published var sourceHasAudio = false
     @Published var clipFps = CineFsClipFps()
+    /// Still frame export status in the transport bar (see StillExport.swift).
+    @Published var still: StillStatus?
+    var stillClear: DispatchWorkItem?
 
     private static let volumeKey = "com.ozcancelik.cinefs.playerVolume"
     private static let mutedKey = "com.ozcancelik.cinefs.playerMuted"
@@ -719,6 +722,12 @@ final class PlayerController: ObservableObject {
 
     func toggle() { if let p = player { cinefs_player_toggle(p); refreshState() } }
     func seek(_ frame: Double) { if let p = player { cinefs_player_seek(p, frame); position = frame } }
+    /// Pauses playback (before exporting the frame on screen).
+    func pause() {
+        guard let p = player else { return }
+        cinefs_player_pause(p)
+        refreshState()
+    }
     func step(_ d: Int) {
         guard let p = player else { return }
         cinefs_player_pause(p)
@@ -834,6 +843,7 @@ struct PlayerScreen: View {
                 }
                 .toggleStyle(.button)
                 .help("Loop (L)")
+                StillExportButton(c: c)
                 LookToggleButton(isOn: $c.showLook, look: c.look)
             }
             .padding(.horizontal, 12)
@@ -967,6 +977,8 @@ final class MountManager: ObservableObject {
     @Published var mounts: [ActiveMountItem] = []
     /// Mounts still being indexed (shown above `mounts` with per-clip progress).
     @Published var pending: [PendingMount] = []
+    /// CinemaDNG exports, running and finished (shown above the mounts until closed).
+    @Published var exports: [ExportTask] = []
     /// UserDefaults keys for the persisted preferences (defaults for clips mounted from now on).
     private enum Pref {
         static let mode = "com.ozcancelik.cinefs.payloadMode"
@@ -1536,7 +1548,7 @@ struct MainMountWindowView: View {
 
             // Drop Zone + Mount List
             ZStack {
-                if manager.mounts.isEmpty && manager.pending.isEmpty {
+                if manager.mounts.isEmpty && manager.pending.isEmpty && manager.exports.isEmpty {
                     VStack(spacing: 14) {
                         Image(systemName: "arrow.down.doc.fill")
                             .font(.system(size: 42))
@@ -1562,6 +1574,9 @@ struct MainMountWindowView: View {
                 } else {
                     ScrollView {
                         LazyVStack(spacing: 12) {
+                            ForEach(manager.exports) { t in
+                                ExportCardView(task: t)
+                            }
                             ForEach(manager.pending) { p in
                                 PendingMountCardView(pending: p)
                             }
@@ -2080,6 +2095,9 @@ struct ClipTableView: View {
                     Button("Show in Finder") {
                         manager.revealInFinder(path: clipPath(clip.folderName))
                     }
+                    Button("Export as CinemaDNG…") {
+                        manager.exportClips(item: item, indices: [idx])
+                    }
                     if let f = item.fps[idx] {
                         Menu("Playback Frame Rate") {
                             PlaybackRateMenuItems(fps: f) { item.setPlaybackRate(index: idx, tag: $0) }
@@ -2135,6 +2153,15 @@ struct MountCardView: View {
                 .tint(.orange)
                 .controlSize(.small)
                 .disabled(manager.isImportingToResolve)
+
+                Button {
+                    manager.exportClips(item: item, indices: Array(item.clips.indices))
+                } label: {
+                    Label("Export All…", systemImage: "square.and.arrow.up")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .help("Write every clip of this mount as CinemaDNG folders to a folder you choose")
 
                 Button(role: .destructive) {
                     manager.unmount(item: item)

@@ -121,6 +121,18 @@ void cinefs_set_conform_rule(uint32_t num, uint32_t den);
 /* Re-applies the rule to a mount's clips; returns how many changed. */
 uint32_t cinefs_mount_refresh_conform(const CineFsMountHandle* handle);
 
+/* ---- CinemaDNG export (background thread) ---- */
+typedef struct CineFsExportJob CineFsExportJob;
+/* event: 0 = clip started (text = folder name), 1 = progress (done/total bytes of the current
+   clip), 2 = clip done (text = written folder), 3 = clip failed (text = reason), 4 = finished
+   (done = clips exported, total = clips failed, text = "cancelled" or ""). 4 is always last.
+   Called from background threads, never concurrently; text is only valid during the call. */
+typedef void (*CineFsExportEventFn)(void* ctx, uint32_t event, size_t clip, size_t clips, uint64_t done, uint64_t total, const char* text);
+/* mode: 0 = same as the mount (byte-identical), 3 = uncompressed 16-bit. NULL on bad arguments. */
+CineFsExportJob* cinefs_export_start(const CineFsMountHandle* handle, const size_t* clip_indices, size_t count, const char* out_root, uint32_t mode, CineFsExportEventFn callback, void* ctx);
+void cinefs_export_cancel(const CineFsExportJob* job);
+void cinefs_export_free(CineFsExportJob* job); /* does not stop the export */
+
 /* ---- GPU player (wgpu). All calls must be made from the main thread. ---- */
 typedef struct CineFsPlayer CineFsPlayer;
 CineFsPlayer* cinefs_player_create(const CineFsMountHandle* handle, size_t clip_index, void* ns_view, uint32_t width, uint32_t height, char** out_error);
@@ -136,5 +148,12 @@ void cinefs_player_set_loop(CineFsPlayer* p, uint32_t on);
 uint32_t cinefs_player_has_audio(const CineFsPlayer* p); /* 1 if sound is playing through an output device */
 void cinefs_player_set_volume(CineFsPlayer* p, float volume); /* 0.0 (muted) .. 1.0 */
 void cinefs_player_state(const CineFsPlayer* p, double* position, uint64_t* frame_count, double* fps, uint32_t* playing, uint64_t* dropped);
+uint64_t cinefs_player_shown_frame(const CineFsPlayer* p); /* index of the frame on screen */
+/* Called once when a still export ends: ok = 1 with the image size, or 0 with the reason in error
+   (only valid during the call). Runs on a background thread. */
+typedef void (*CineFsStillDoneFn)(void* ctx, uint32_t ok, uint32_t width, uint32_t height, const char* error);
+/* Exports the frame on screen (full resolution, current look) in the background.
+   format: 0 = 8-bit PNG, 1 = 16-bit TIFF. Returns 1 if started (done is then called once). */
+uint32_t cinefs_player_export_still(const CineFsPlayer* p, const char* path, uint32_t format, CineFsStillDoneFn done, void* ctx);
 
 #endif /* CINEFS_FFI_H */

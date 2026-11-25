@@ -83,6 +83,9 @@ fn reduce_block(width: u32) -> u32 {
     if width >= 2500 { 16 } else { 8 }
 }
 
+/// Cheap to clone: the wgpu handles are reference counted, so a clone shares the same device
+/// (used to render stills on a background thread next to the player).
+#[derive(Clone)]
 pub struct Gpu {
     pub instance: wgpu::Instance,
     pub adapter: wgpu::Adapter,
@@ -465,6 +468,20 @@ impl Renderer {
 
     /// Debayers the last uploaded frame and draws it into `target` (a `tw x th` colour attachment).
     pub fn render(&self, target: &wgpu::TextureView, tw: u32, th: u32) {
+        self.render_into(target, self.fit_viewport(tw, th));
+    }
+
+    /// Output size `(w, h)` at full sensor resolution with the stretch applied (one axis is
+    /// enlarged, never reduced), so the whole target is picture with no letterbox.
+    pub fn full_size(&self) -> (u32, u32) {
+        let Some(r) = &self.res else { return (1, 1) };
+        let s = if r.fmt.stretch_y.is_finite() && r.fmt.stretch_y > 0.0 { r.fmt.stretch_y } else { 1.0 };
+        let (w, h) = (r.fmt.width as f64, r.fmt.height as f64);
+        let (ow, oh) = if s >= 1.0 { (w, h * s) } else { (w / s, h) };
+        (ow.round().max(1.0) as u32, oh.round().max(1.0) as u32)
+    }
+
+    fn render_into(&self, target: &wgpu::TextureView, viewport: (f32, f32, f32, f32)) {
         let Some(r) = &self.res else { return };
         let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
         {
@@ -517,7 +534,7 @@ impl Renderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            let (x, y, w, h) = self.fit_viewport(tw, th);
+            let (x, y, w, h) = viewport;
             pass.set_viewport(x, y, w.max(1.0), h.max(1.0), 0.0, 1.0);
             pass.set_pipeline(&self.display_pipe);
             pass.set_bind_group(0, &r.display_bg, &[]);
@@ -529,23 +546,48 @@ impl Renderer {
     /// Renders into an offscreen `Rgba8Unorm` target and reads it back (tests / screenshots).
     /// The renderer must have been created with `TextureFormat::Rgba8Unorm`.
     pub fn render_to_rgba8(&self, tw: u32, th: u32) -> Vec<u8> {
+        self.render_offscreen(wgpu::TextureFormat::Rgba8Unorm, 4, tw, th, self.fit_viewport(tw, th))
+    }
+
+    /// Renders the whole frame at [`Renderer::full_size`] into an `Rgba32Float` target and reads
+    /// it back: display-encoded (Rec.709 curve) RGBA, 0..1, row-major. The renderer must have
+    /// been created with `TextureFormat::Rgba32Float`. Returns `(width, height, pixels)`.
+    pub fn render_full_rgba32f(&self) -> Result<(u32, u32, Vec<f32>), String> {
+        let (w, h) = self.full_size();
+        let max = self.max_texture_dimension();
+        if w > max || h > max {
+            return Err(format!("output {w}x{h} exceeds the GPU texture limit {max}"));
+        }
+        let bytes = self.render_offscreen(wgpu::TextureFormat::Rgba32Float, 16, w, h, (0.0, 0.0, w as f32, h as f32));
+        Ok((w, h, bytes.chunks_exact(4).map(|b| f32::from_ne_bytes([b[0], b[1], b[2], b[3]])).collect()))
+    }
+
+    fn render_offscreen(
+        &self,
+        format: wgpu::TextureFormat,
+        bytes_per_px: u32,
+        tw: u32,
+        th: u32,
+        viewport: (f32, f32, f32, f32),
+    ) -> Vec<u8> {
         let tex = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("offscreen"),
             size: wgpu::Extent3d { width: tw, height: th, depth_or_array_layers: 1 },
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
+            format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
         let view = tex.create_view(&Default::default());
-        self.render(&view, tw, th);
+        self.render_into(&view, viewport);
 
-        let row = (tw * 4).div_ceil(256) * 256;
+        let line = tw * bytes_per_px;
+        let row = line.div_ceil(256) * 256;
         let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("readback"),
-            size: (row * th) as u64,
+            size: (row as u64) * (th as u64),
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
@@ -563,11 +605,10 @@ impl Renderer {
         slice.map_async(wgpu::MapMode::Read, |_| {});
         let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
         let data = slice.get_mapped_range().expect("map readback");
-        let mut out = vec![0u8; (tw * th * 4) as usize];
+        let (line, row) = (line as usize, row as usize);
+        let mut out = vec![0u8; line * th as usize];
         for y in 0..th as usize {
-            let s = y * row as usize;
-            let d = y * tw as usize * 4;
-            out[d..d + tw as usize * 4].copy_from_slice(&data[s..s + tw as usize * 4]);
+            out[y * line..(y + 1) * line].copy_from_slice(&data[y * row..y * row + line]);
         }
         drop(data);
         buf.unmap();

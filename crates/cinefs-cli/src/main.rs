@@ -1,12 +1,11 @@
-mod png;
-
+use cinefs_core::export::{self, ExportOptions};
 use cinefs_core::focus_probe::{self, ProbeAccum, ProbeConfig};
 use cinefs_core::nfs::{unmount_path, MountedVolume};
 use cinefs_core::vfs::{CineFs, MountedClip};
 use cinefs_core::{DngPayloadMode, Result};
+use cinefs_player::still::StillFormat;
 use std::env;
 use std::fs::{self, File};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -65,6 +64,7 @@ fn print_usage() {
            cinefs-cli export <mlv_mcraw_or_braw_path> <out_dir> [--mode auto|passthrough|packed|unpacked16] [--frames N]\n  \
            cinefs-cli mount <clip_or_dir> <mount_point> [--mode auto|passthrough|packed|unpacked16] [--cache-mb N] [--open]\n  \
            cinefs-cli mount-bench <mlv_mcraw_or_braw_path> [--mode auto|passthrough|packed|unpacked16]\n  \
+           cinefs-cli still <mlv_mcraw_or_braw_path> <frame> <out.png|out.tif> [--format png|tiff]\n  \
            cinefs-cli focus-probe <mlv_mcraw_or_braw_path> <out_dir> [--frames N]\n  \
            cinefs-cli unmount <mount_point>",
         env!("CARGO_PKG_VERSION")
@@ -390,78 +390,64 @@ fn cmd_export(
     mode: DngPayloadMode,
     max_frames: Option<usize>,
 ) -> Result<()> {
-    let t0 = Instant::now();
-    let mounted = Arc::new(MountedClip::open(mlv_path, 0, mode)?);
-    let clip_dir = out_root.join(&mounted.folder_name);
-    fs::create_dir_all(&clip_dir)?;
-
-    let total_frames = mounted
-        .clip
-        .frames
-        .len()
-        .min(max_frames.unwrap_or(usize::MAX));
-
+    let mounted = MountedClip::open(mlv_path, 0, mode)?;
+    fs::create_dir_all(out_root)?;
+    let opts = ExportOptions {
+        mode: None,
+        range: max_frames.map(|n| 0..n),
+        threads: thread::available_parallelism().map_or(4, |n| n.get()),
+        extra_files: mounted.sidecar_xmp_from_disk().into_iter().collect(),
+    };
+    let total_frames = max_frames.map_or(mounted.clip.frames.len(), |n| n.min(mounted.clip.frames.len()));
     println!(
-        "Exporting {} frames to {} ({})...",
+        "Exporting {} frames of {} to {} ({})...",
         total_frames,
-        clip_dir.display(),
+        mounted.folder_name,
+        out_root.display(),
         mounted.runtime().dng_template.mode.description()
     );
 
-    let threads = thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4);
-    let next_frame = Arc::new(AtomicUsize::new(0));
-    let clip_dir_arc = Arc::new(clip_dir.clone());
-    let mut handles = Vec::with_capacity(threads);
-
-    for _ in 0..threads {
-        let m = Arc::clone(&mounted);
-        let counter = Arc::clone(&next_frame);
-        let dir = Arc::clone(&clip_dir_arc);
-        handles.push(thread::spawn(move || -> Result<u64> {
-            let rt = m.runtime();
-            let mut written_bytes = 0u64;
-            loop {
-                let idx = counter.fetch_add(1, Ordering::Relaxed);
-                if idx >= total_frames {
-                    break;
-                }
-                let file_path = dir.join(m.frame_file_name(idx));
-                let hdr = rt.dng_template.build_header(&m.clip, idx);
-                let payload = rt.dng_template.build_payload(&m.clip, idx)?;
-                let mut f = File::create(file_path)?;
-                f.write_all(&hdr)?;
-                f.write_all(&payload)?;
-                written_bytes += (hdr.len() + payload.len()) as u64;
+    install_signal_handlers();
+    let last_pct = AtomicUsize::new(usize::MAX);
+    let report = export::export_clip(
+        &mounted,
+        out_root,
+        &opts,
+        &|p| {
+            let pct = (p.bytes_done * 100).checked_div(p.bytes_total).map_or(100, |v| v as usize);
+            if last_pct.swap(pct, Ordering::Relaxed) != pct {
+                eprint!("\r  {pct:3}%  ({}/{} frames)", p.frames_done, p.frames_total);
             }
-            Ok(written_bytes)
-        }));
-    }
-
-    let mut total_bytes = 0u64;
-    for h in handles {
-        total_bytes += h.join().unwrap()?;
-    }
-
-    if let Some(wav) = &mounted.wav {
-        let wav_path = clip_dir.join(mounted.wav_file_name());
-        let mut wf = File::create(wav_path)?;
-        let mut buf = vec![0u8; wav.file_size() as usize];
-        let n = wav.read_at(&mounted.clip, 0, &mut buf)?;
-        wf.write_all(&buf[..n])?;
-        total_bytes += n as u64;
-    }
-
-    let info_path = clip_dir.join("info.json");
-    fs::write(info_path, &mounted.runtime().info_json)?;
-
-    let elapsed = t0.elapsed().as_secs_f64();
+        },
+        &STOP_REQUESTED,
+    );
+    eprintln!();
+    let report = report?;
     println!(
-        "Done in {:.2}s ({:.1} fps, {:.2} MB written).",
-        elapsed,
-        (total_frames as f64) / elapsed,
-        (total_bytes as f64) / (1024.0 * 1024.0)
+        "Done in {:.2}s ({:.1} fps, {:.2} MB written) -> {}",
+        report.elapsed_secs,
+        (report.frames as f64) / report.elapsed_secs.max(1e-9),
+        (report.bytes as f64) / (1024.0 * 1024.0),
+        report.out_dir.display()
+    );
+    Ok(())
+}
+
+/// Renders frame `frame` like the player shows it (look applied) and writes a PNG / TIFF.
+fn cmd_still(path: &Path, frame: usize, out: &Path, format: Option<StillFormat>) -> Result<()> {
+    let format = format
+        .or_else(|| out.extension().and_then(|e| e.to_str()).and_then(StillFormat::from_extension))
+        .unwrap_or(StillFormat::Tiff16);
+    let err = |msg: String| cinefs_core::Error::InvalidFormat(msg);
+    let clip = Arc::new(MountedClip::open(path, 0, DngPayloadMode::Auto)?);
+    let gpu = cinefs_player::gpu::Gpu::new(None).map_err(err)?;
+    let t0 = Instant::now();
+    let (w, h) = cinefs_player::still::export_still(&gpu, &clip, frame, out, format).map_err(err)?;
+    println!(
+        "Wrote {} ({w}x{h}, {}) in {:.2}s",
+        out.display(),
+        if format == StillFormat::Png8 { "8-bit PNG" } else { "16-bit TIFF" },
+        t0.elapsed().as_secs_f64()
     );
     Ok(())
 }
@@ -675,7 +661,7 @@ fn cmd_focus_probe(path: &Path, out_dir: &Path, max_frames: Option<usize>) -> Re
             full.extend_from_slice(&colour(x, y));
         }
     }
-    fs::write(out_dir.join("persistence.png"), png::encode_rgb(w, h, &full))?;
+    fs::write(out_dir.join("persistence.png"), cinefs_player::image_io::encode_png_rgb8(w, h, &full, false))?;
 
     // 4x zoom on the densest 64x64 cell of candidates.
     if !cands.is_empty() {
@@ -693,7 +679,7 @@ fn cmd_focus_probe(path: &Path, out_dir: &Path, max_frames: Option<usize>) -> Re
                 zoom.extend_from_slice(&colour(x0 + x / k, y0 + y / k));
             }
         }
-        fs::write(out_dir.join("zoom.png"), png::encode_rgb(zw * k, zh * k, &zoom))?;
+        fs::write(out_dir.join("zoom.png"), cinefs_player::image_io::encode_png_rgb8(zw * k, zh * k, &zoom, false))?;
         println!("zoom.png shows x {x0}..{} y {y0}..{} at {k}x", x0 + zw, y0 + zh);
     }
     println!("wrote persistence.png, zoom.png, candidates.csv, report.txt to {}", out_dir.display());
@@ -740,6 +726,21 @@ fn main() {
                 std::process::exit(1);
             }
             cmd_focus_probe(&path_arg, &PathBuf::from(&args[3]), parse_frame_limit(&args[4..]))
+        }
+        "still" => {
+            if args.len() < 5 {
+                print_usage();
+                std::process::exit(1);
+            }
+            let Ok(frame) = args[3].parse::<usize>() else {
+                eprintln!("Error: frame must be a number, got '{}'", args[3]);
+                std::process::exit(1);
+            };
+            let format = args[5..]
+                .windows(2)
+                .find(|w| w[0] == "--format")
+                .and_then(|w| StillFormat::from_extension(&w[1]));
+            cmd_still(&path_arg, frame, &PathBuf::from(&args[4]), format)
         }
         "mount-bench" => cmd_mount_bench(&path_arg, mode),
         "unmount" => unmount_path(&path_arg, true),

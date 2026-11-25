@@ -162,5 +162,54 @@ pub unsafe extern "C" fn cinefs_player_state(
     }
 }
 
+/// Index of the frame on screen (for naming an exported still).
+#[no_mangle]
+pub unsafe extern "C" fn cinefs_player_shown_frame(p: *const Player) -> u64 {
+    p.as_ref().map_or(0, |p| p.shown_frame() as u64)
+}
+
+/// Called once when a still export ends: `ok` 1 with the image size, or 0 with the reason in
+/// `error` (only valid during the call). Runs on a background thread.
+pub type CineFsStillDoneFn =
+    unsafe extern "C" fn(ctx: *mut c_void, ok: u32, width: u32, height: u32, error: *const std::os::raw::c_char);
+
+struct SendPtr(*mut c_void);
+// SAFETY: the pointer is only handed back to the caller's callback, which owns its thread safety.
+unsafe impl Send for SendPtr {}
+
+/// Exports the frame on screen to `path` in the background. `format`: 0 = 8-bit PNG,
+/// 1 = 16-bit TIFF. Returns 1 if started (`done` is then called exactly once), 0 on bad arguments.
+#[no_mangle]
+pub unsafe extern "C" fn cinefs_player_export_still(
+    p: *const Player,
+    path: *const std::os::raw::c_char,
+    format: u32,
+    done: Option<CineFsStillDoneFn>,
+    ctx: *mut c_void,
+) -> u32 {
+    let (Some(p), Some(done)) = (p.as_ref(), done) else { return 0 };
+    if path.is_null() {
+        return 0;
+    }
+    let Ok(path) = std::ffi::CStr::from_ptr(path).to_str() else { return 0 };
+    let format = match format {
+        0 => crate::still::StillFormat::Png8,
+        1 => crate::still::StillFormat::Tiff16,
+        _ => return 0,
+    };
+    let ctx = SendPtr(ctx);
+    p.export_still(path.into(), format, move |result| {
+        let ctx = ctx;
+        match result {
+            Ok((w, h)) => done(ctx.0, 1, w, h, std::ptr::null()),
+            Err(e) => {
+                let msg = std::ffi::CString::new(e.replace('\0', " ")).unwrap_or_default();
+                done(ctx.0, 0, 0, 0, msg.as_ptr());
+            }
+        }
+    });
+    1
+}
+
 #[allow(dead_code)]
 fn _keep(_: *mut c_void, _: *const CineFsMountHandle) {}

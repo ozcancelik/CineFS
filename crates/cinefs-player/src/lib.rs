@@ -4,7 +4,9 @@ pub mod audio;
 pub mod engine;
 pub mod ffi;
 pub mod gpu;
+pub mod image_io;
 pub mod player;
+pub mod still;
 
 // Re-exported so native shells use exactly the versions the player was built with.
 pub use raw_window_handle;

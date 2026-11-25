@@ -401,6 +401,41 @@ impl MountedClip {
         format!("{}.wav", self.folder_name)
     }
 
+    /// DNG template and `info.json` for writing this clip with `mode`, carrying the clip's live
+    /// processing (stretch bake, focus / bad pixel / stripe fixes, dual ISO, look, conform).
+    /// For the clip's own mode this is exactly what the mount serves.
+    pub fn template_for_mode(&self, mode: DngPayloadMode) -> (DngTemplate, Vec<u8>) {
+        let rt = self.runtime();
+        if mode == self.requested_mode {
+            return (rt.dng_template.clone(), rt.info_json.clone());
+        }
+        let mut tpl = DngTemplate::new_with_processing(
+            &self.clip,
+            mode,
+            self.folder_name.clone(),
+            rt.options.stretch_bake,
+            rt.stretch_y,
+            rt.focus_fix.clone(),
+            rt.dual_iso.clone(),
+            rt.bad_pixels.clone(),
+            rt.stripes.clone(),
+        );
+        let info_json = build_info_json(&self.clip, &tpl);
+        tpl.set_look(&self.clip, rt.look.dng());
+        tpl.set_frame_rate(&self.clip, rt.conform);
+        (tpl, info_json)
+    }
+
+    /// The `.xmp` sidecar saved next to the source clip, under the name the mount serves it as.
+    pub fn sidecar_xmp_from_disk(&self) -> Option<(String, Vec<u8>)> {
+        let sidecar = self.clip.chunk_paths.first()?.with_extension("xmp");
+        let bytes = fs::read(sidecar).ok()?;
+        if bytes.is_empty() || bytes.len() > 4 * 1024 * 1024 {
+            return None;
+        }
+        Some((format!("{}_000000.xmp", self.folder_name), bytes))
+    }
+
     /// Reads `[offset .. offset + dst.len()]` from virtual `.dng` frame `frame_index`.
     ///
     /// - If the read lies entirely within the DNG header (`offset + len <= header_len`),
@@ -752,6 +787,45 @@ impl CineFs {
             .enumerate()
             .filter(|(_, c)| c.refresh_conform())
             .map(|(i, _)| i)
+            .collect()
+    }
+
+    /// Export items for `clip_indices` (unknown indices are skipped), with each clip's `.xmp`.
+    pub fn export_items(&self, clip_indices: &[usize]) -> Vec<crate::export::ExportItem> {
+        clip_indices
+            .iter()
+            .filter_map(|&i| {
+                Some(crate::export::ExportItem {
+                    clip: Arc::clone(self.clips.get(i)?),
+                    extra_files: self.clip_xmp_files(i),
+                })
+            })
+            .collect()
+    }
+
+    /// `.xmp` overlay files currently in clip `clip_index`'s folder (as the mount serves them).
+    pub fn clip_xmp_files(&self, clip_index: usize) -> Vec<(String, Vec<u8>)> {
+        let Some(clip) = self.clips.get(clip_index) else {
+            return Vec::new();
+        };
+        let dir_node_id = Self::encode_node_id(clip.clip_id, SUB_DIR);
+        let Ok(ov) = self.overlay.read() else {
+            return Vec::new();
+        };
+        ov.dir_entries
+            .get(&dir_node_id)
+            .into_iter()
+            .flatten()
+            .filter_map(|id| ov.by_id.get(id))
+            .filter(|f| {
+                !f.name.starts_with('.')
+                    && !f.data.is_empty()
+                    && Path::new(&f.name)
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("xmp"))
+            })
+            .map(|f| (f.name.clone(), f.data.clone()))
             .collect()
     }
 

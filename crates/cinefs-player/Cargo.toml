@@ -17,3 +17,4 @@ pollster = "0.4"
 bytemuck = { version = "1", features = ["derive"] }
 raw-window-handle = "0.6"
 cpal = "0.18.2"
+miniz_oxide = "0.9.1"

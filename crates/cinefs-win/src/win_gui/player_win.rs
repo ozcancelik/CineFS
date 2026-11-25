@@ -6,7 +6,8 @@
 //! with the screen instead of on the coarse `WM_TIMER` grid. The picture follows the audio clock
 //! when the clip has sound (see `cinefs_player::audio`).
 //!
-//! Keys (same as the Mac player): Space play/pause, ←/→ one frame (Shift: 10), Home/End, L loop, M mute.
+//! Keys (same as the Mac player): Space play/pause, ←/→ one frame (Shift: 10), Home/End, L loop, M mute,
+//! Ctrl+Shift+S export the frame on screen as PNG / TIFF.
 //!
 //! The adjustments sidebar (toggled from the transport bar) sets the clip's look: always shown in
 //! the player, and with "Apply to DNG" exposure and white balance are also written into the DNG
@@ -16,11 +17,13 @@ use super::*;
 use cinefs_core::look::{self, ClipLook};
 use cinefs_core::vfs::{CineFs, MountedClip};
 use cinefs_player::player::Player;
+use cinefs_player::still::StillFormat;
 use cinefs_player::raw_window_handle::{
     RawDisplayHandle, RawWindowHandle, Win32WindowHandle, WindowsDisplayHandle,
 };
 use std::cell::RefCell;
 use std::num::NonZeroIsize;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -45,6 +48,11 @@ extern "system" {
     fn GetCursorPos(lpPoint: *mut Point) -> i32;
 }
 
+#[link(name = "comdlg32", kind = "raw-dylib")]
+extern "system" {
+    fn GetSaveFileNameW(lpofn: *mut OpenFileNameW) -> i32;
+}
+
 #[link(name = "dwmapi", kind = "raw-dylib")]
 extern "system" {
     fn DwmFlush() -> i32;
@@ -57,10 +65,13 @@ const WM_LBUTTONDBLCLK: u32 = 0x0203;
 const WM_MOUSEWHEEL_MSG: u32 = 0x020A;
 const CS_DBLCLKS: u32 = 0x0008;
 const WM_APP_TICK: u32 = 0x8000 + 17;
+/// A still export finished; `lParam` is a `Box<StillDone>`.
+const WM_APP_STILL: u32 = 0x8000 + 18;
 const WS_CHILD: u32 = 0x4000_0000;
 const WS_CLIPSIBLINGS: u32 = 0x0400_0000;
 const GWLP_USERDATA: i32 = -21;
 const VK_SHIFT: i32 = 0x10;
+const VK_CONTROL: i32 = 0x11;
 
 const PLAYER_CLASS: &str = "CineFSPlayerWindowClass";
 const VIDEO_CLASS: &str = "CineFSPlayerVideoClass";
@@ -87,7 +98,21 @@ enum Part {
     Look,
     /// Frame-rate chip: opens the playback-rate menu.
     Fps,
+    /// "Export Frame…" (camera).
+    Still,
+    /// "Frame saved" after an export: shows the file in Explorer.
+    StillSaved,
 }
+
+/// Outcome of the last still export, shown on the transport bar for a few seconds.
+enum StillStatus {
+    Saving,
+    Saved(PathBuf),
+    Failed,
+}
+
+/// Sent from the export thread back to the window.
+type StillDone = (PathBuf, Result<(u32, u32), String>);
 
 struct PlayerWin {
     hwnd: *mut c_void,
@@ -115,6 +140,7 @@ struct PlayerWin {
     drag: Option<Drag>,
     hover: Option<Part>,
     parts: Vec<(Part, Rect)>,
+    still: Option<(StillStatus, Instant)>,
     ticks: u32,
     tick_pending: Arc<AtomicBool>,
     pacer_stop: Arc<AtomicBool>,
@@ -297,6 +323,7 @@ pub(super) unsafe fn open(vfs: Arc<CineFs>, clip_index: usize, title: &str, star
         drag: None,
         hover: None,
         parts: Vec::new(),
+        still: None,
         ticks: 0,
         tick_pending: Arc::new(AtomicBool::new(false)),
         pacer_stop: Arc::new(AtomicBool::new(false)),
@@ -1055,7 +1082,9 @@ unsafe fn blit_panel(
 
 unsafe fn handle_key(st: &mut PlayerWin, vk: usize) -> bool {
     let shift = GetKeyState(VK_SHIFT) < 0;
+    let ctrl = GetKeyState(VK_CONTROL) < 0;
     match vk {
+        0x53 if ctrl && shift => export_frame(st),           // Ctrl+Shift+S
         0x20 => st.player.engine.toggle(),                    // Space
         0x25 => step(st, if shift { -10 } else { -1 }),       // Left
         0x27 => step(st, if shift { 10 } else { 1 }),         // Right
@@ -1092,6 +1121,12 @@ unsafe fn click(st: &mut PlayerWin, x: i32, y: i32) {
             save_volume(st);
         }
         Some(Part::Look) => toggle_look_bar(st),
+        Some(Part::Still) => export_frame(st),
+        Some(Part::StillSaved) => {
+            if let Some((StillStatus::Saved(path), _)) = &st.still {
+                reveal_file(path);
+            }
+        }
         Some(Part::Fps) => {
             if let Some(&(_, r)) = st.parts.iter().find(|(p, _)| *p == Part::Fps) {
                 let mut rc = Rect::default();
@@ -1120,6 +1155,125 @@ unsafe fn click(st: &mut PlayerWin, x: i32, y: i32) {
     invalidate_bar(st);
 }
 
+// ---- Still frame export ----
+
+fn still_pref_path(name: &str) -> PathBuf {
+    crate::shell::data_dir().join(name)
+}
+
+/// Folder of the last exported still, else the user's Pictures folder.
+fn still_initial_dir() -> Option<PathBuf> {
+    std::fs::read_to_string(still_pref_path("still_folder.txt"))
+        .ok()
+        .map(|s| PathBuf::from(s.trim()))
+        .filter(|p| p.is_dir())
+        .or_else(|| std::env::var_os("USERPROFILE").map(|h| PathBuf::from(h).join("Pictures")).filter(|p| p.is_dir()))
+}
+
+/// Save dialog for a still: returns the path (with the format's extension) and the format.
+unsafe fn save_still_dialog(hwnd: *mut c_void, default_name: &str, format: StillFormat) -> Option<(PathBuf, StillFormat)> {
+    const OFN_OVERWRITEPROMPT: u32 = 0x2;
+    const OFN_NOCHANGEDIR: u32 = 0x8;
+    const OFN_PATHMUSTEXIST: u32 = 0x800;
+    const OFN_EXPLORER: u32 = 0x80000;
+    let mut file_buf = [0u16; 1024];
+    for (i, c) in default_name.encode_utf16().take(file_buf.len() - 1).enumerate() {
+        file_buf[i] = c;
+    }
+    // Filter order matches the index check below: 1 = TIFF, 2 = PNG.
+    let filter: Vec<u16> = "TIFF image, 16-bit (*.tif)\0*.tif;*.tiff\0PNG image, 8-bit (*.png)\0*.png\0\0".encode_utf16().collect();
+    let title = wstr("Export Frame");
+    let def_ext = wstr(format.extension());
+    let initial = still_initial_dir().map(|p| wstr(&p.to_string_lossy()));
+    let mut ofn: OpenFileNameW = std::mem::zeroed();
+    ofn.l_struct_size = std::mem::size_of::<OpenFileNameW>() as u32;
+    ofn.hwnd_owner = hwnd;
+    ofn.lpstr_filter = filter.as_ptr();
+    ofn.n_filter_index = if format == StillFormat::Png8 { 2 } else { 1 };
+    ofn.lpstr_file = file_buf.as_mut_ptr();
+    ofn.n_max_file = file_buf.len() as u32;
+    ofn.lpstr_initial_dir = initial.as_ref().map_or(ptr::null(), |v| v.as_ptr());
+    ofn.lpstr_title = title.as_ptr();
+    ofn.lpstr_def_ext = def_ext.as_ptr();
+    ofn.flags = OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR | OFN_PATHMUSTEXIST | OFN_EXPLORER;
+    if GetSaveFileNameW(&mut ofn) == 0 {
+        return None;
+    }
+    let len = file_buf.iter().position(|&c| c == 0).unwrap_or(file_buf.len());
+    let mut path = PathBuf::from(String::from_utf16_lossy(&file_buf[..len]));
+    // A typed .png / .tif wins; otherwise the chosen file type decides and its extension is added.
+    let typed = path.extension().and_then(|e| e.to_str()).and_then(StillFormat::from_extension);
+    let format = typed.unwrap_or(if ofn.n_filter_index == 2 { StillFormat::Png8 } else { StillFormat::Tiff16 });
+    if typed.is_none() {
+        let mut name = path.file_name().unwrap_or_default().to_os_string();
+        name.push(".");
+        name.push(format.extension());
+        path.set_file_name(name);
+    }
+    Some((path, format))
+}
+
+/// Pauses, asks where to save the frame on screen and exports it on a background thread.
+unsafe fn export_frame(st: &mut PlayerWin) {
+    if matches!(st.still, Some((StillStatus::Saving, _))) {
+        return;
+    }
+    st.player.engine.pause();
+    let frame = st.player.shown_frame();
+    let saved_format = std::fs::read_to_string(still_pref_path("still_format.txt")).ok();
+    let format = saved_format.as_deref().and_then(|s| StillFormat::from_extension(s.trim())).unwrap_or(StillFormat::Tiff16);
+    let default_name = format!("{}_{frame:06}.{}", st.player.clip().folder_name, format.extension());
+    let Some((path, format)) = save_still_dialog(st.hwnd, &default_name, format) else { return };
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::write(still_pref_path("still_folder.txt"), dir.to_string_lossy().as_bytes());
+        if export_ui::inside_mount(dir) {
+            still_error(st.hwnd, "Choose a folder outside the CineFS drive to save the frame to.");
+            return;
+        }
+    }
+    let _ = std::fs::write(still_pref_path("still_format.txt"), format.extension());
+    cinefs_core::log_info!("UI: export frame {frame} -> '{}'", path.display());
+    st.still = Some((StillStatus::Saving, Instant::now()));
+    let hwnd = st.hwnd as usize;
+    let target = path.clone();
+    st.player.export_still(path, format, move |result| {
+        let done: *mut StillDone = Box::into_raw(Box::new((target, result)));
+        // If the window is gone the message is not posted: free the result here.
+        if unsafe { PostMessageW(hwnd as *mut c_void, WM_APP_STILL, 0, done as isize) } == 0 {
+            drop(unsafe { Box::from_raw(done) });
+        }
+    });
+}
+
+unsafe fn still_finished(st: &mut PlayerWin, (path, result): StillDone) {
+    match result {
+        Ok((w, h)) => {
+            cinefs_core::log_info!("UI: frame saved to '{}' ({w}x{h})", path.display());
+            st.still = Some((StillStatus::Saved(path), Instant::now()));
+        }
+        Err(e) => {
+            st.still = Some((StillStatus::Failed, Instant::now()));
+            invalidate_bar(st);
+            still_error(st.hwnd, &format!("The frame could not be saved to\n{}\n\n{e}", path.display()));
+        }
+    }
+    invalidate_bar(st);
+}
+
+unsafe fn still_error(hwnd: *mut c_void, text: &str) {
+    const MB_ICONWARNING: u32 = 0x30;
+    MessageBoxW(hwnd, wstr(text).as_ptr(), wstr("Export Frame").as_ptr(), MB_ICONWARNING);
+}
+
+/// Opens Explorer with `path` selected.
+fn reveal_file(path: &std::path::Path) {
+    use std::os::windows::process::CommandExt;
+    let arg = format!("/select,\"{}\"", path.display());
+    if let Err(e) = std::process::Command::new("explorer.exe").raw_arg(&arg).spawn() {
+        cinefs_core::log_warn!("explorer.exe /select failed: {e}");
+    }
+}
+
 /// Paints the transport bar (canvas shapes + GDI text) and records the hit regions.
 unsafe fn paint_bar(st: &mut PlayerWin, hdc_win: *mut c_void, client_w: i32, client_h: i32) {
     let dpi = st.dpi;
@@ -1130,6 +1284,17 @@ unsafe fn paint_bar(st: &mut PlayerWin, hdc_win: *mut c_void, client_w: i32, cli
         return;
     }
     let mut parts: Vec<(Part, Rect)> = Vec::new();
+    // A finished export's message goes away after a while (an error stays longer).
+    if let Some((status, at)) = &st.still {
+        let keep = match status {
+            StillStatus::Saving => None,
+            StillStatus::Saved(_) => Some(6),
+            StillStatus::Failed => Some(12),
+        };
+        if keep.is_some_and(|secs| at.elapsed() > Duration::from_secs(secs)) {
+            st.still = None;
+        }
+    }
     // Sound plays along unless the clip is conformed to another frame rate.
     st.has_audio = st.player.has_audio();
     let source_audio = st.player.clip().wav.is_some();
@@ -1171,6 +1336,8 @@ unsafe fn paint_bar(st: &mut PlayerWin, hdc_win: *mut c_void, client_w: i32, cli
         let mut right = w - pad;
         let look_r = button(canvas, &mut texts, &mut parts, Part::Look, right - btn, '\u{E9E9}', st.show_look || !st.look.is_neutral());
         right = look_r.left - scale_dpi(6, dpi);
+        let still_r = button(canvas, &mut texts, &mut parts, Part::Still, right - btn, '\u{E722}', false);
+        right = still_r.left - scale_dpi(6, dpi);
         let loop_r = button(canvas, &mut texts, &mut parts, Part::Loop, right - btn, '\u{E8EE}', looping);
         right = loop_r.left - scale_dpi(8, dpi);
         if st.has_audio {
@@ -1186,6 +1353,21 @@ unsafe fn paint_bar(st: &mut PlayerWin, hdc_win: *mut c_void, client_w: i32, cli
             // Not a button: the sound is off while the clip plays at a conformed rate.
             let r = Rect { left: right - btn, top: 0, right, bottom: bar_h };
             texts.push(('\u{E74F}'.to_string(), r, COL_TEXT_MUTED, true, DT_CENTER | DT_VCENTER | DT_SINGLELINE));
+            right = r.left - scale_dpi(10, dpi);
+        }
+
+        // Result of the last still export (the saved one opens Explorer).
+        if let Some((status, _)) = &st.still {
+            let (label, color) = match status {
+                StillStatus::Saving => ("Saving frame…", COL_TEXT_SECONDARY),
+                StillStatus::Saved(_) => ("Frame saved", COL_EMERALD_TEXT),
+                StillStatus::Failed => ("Export failed", COL_ERR_TEXT),
+            };
+            let r = Rect { left: right - scale_dpi(8 * label.chars().count() as i32 + 4, dpi), top: 0, right, bottom: bar_h };
+            texts.push((label.to_string(), r, color, false, DT_RIGHT | DT_VCENTER | DT_SINGLELINE));
+            if matches!(status, StillStatus::Saved(_)) {
+                parts.push((Part::StillSaved, r));
+            }
             right = r.left - scale_dpi(10, dpi);
         }
 
@@ -1321,6 +1503,13 @@ unsafe extern "system" fn player_proc(hwnd: *mut c_void, msg: u32, w_param: usiz
                         invalidate_bar(st);
                     }
                 }
+            }
+            0
+        }
+        WM_APP_STILL => {
+            let done = Box::from_raw(l_param as *mut StillDone);
+            if let Some(st) = win_state(hwnd) {
+                still_finished(st, *done);
             }
             0
         }
