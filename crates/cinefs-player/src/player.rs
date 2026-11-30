@@ -113,36 +113,40 @@ pub struct Player {
     shown_frame: Option<usize>,
 }
 
+/// Surface format the renderer is built for before the window exists. Nearly every Metal / DX12
+/// swap chain offers it; if the real surface picks another one the renderer is rebuilt.
+const PREFERRED_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8Unorm;
+
+/// The slow part of starting a player, which needs no window: GPU device, shader compilation
+/// and the decoder threads. [`Player::prepare`] runs on any thread, so the UI can open the window
+/// (and show a loading indicator) while it works; [`Player::attach`] then finishes on the UI thread.
+pub struct Prepared {
+    gpu: Gpu,
+    renderer: Renderer,
+    format: wgpu::TextureFormat,
+    fmt: FrameFormat,
+    engine: Engine,
+    clip: Arc<MountedClip>,
+    fps: f64,
+    /// Crash marker, removed when the player is attached (or this is dropped).
+    init_guard: crate::gpu::InitGuard,
+}
+
+// `prepare` runs on a worker thread and the result moves to the UI thread.
+const _: fn() = || {
+    fn is_send<T: Send>() {}
+    is_send::<Prepared>();
+};
+
 impl Player {
-    /// # Safety
-    /// `target` must refer to a live native view/window that outlives the returned player.
-    pub unsafe fn new(
-        clip: Arc<MountedClip>,
-        target: wgpu::SurfaceTargetUnsafe,
-        width: u32,
-        height: u32,
-    ) -> Result<Self, String> {
-        // Armed across the driver-facing calls only; a crash in there leaves the marker behind.
+    /// Builds everything that does not need the window. Safe to call from a background thread.
+    pub fn prepare(clip: Arc<MountedClip>) -> Result<Prepared, String> {
+        // Armed across the driver-facing calls; a crash in there leaves the marker behind.
         let init_guard = crate::gpu::InitGuard::begin()?;
-        let instance = crate::gpu::new_instance();
-        let surface = instance.create_surface_unsafe(target).map_err(|e| format!("surface: {e}"))?;
-        let gpu = Gpu::with_instance(instance, Some(&surface))?;
-
-        let mut config = surface
-            .get_default_config(&gpu.adapter, width.max(1), height.max(1))
-            .ok_or("surface is not supported by the GPU adapter")?;
-        // The shader applies the Rec.709 curve itself, so the surface must not be an sRGB format.
-        let caps = surface.get_capabilities(&gpu.adapter);
-        if let Some(f) = caps.formats.iter().copied().find(|f| !f.is_srgb()) {
-            config.format = f;
-        }
-        config.present_mode = wgpu::PresentMode::Fifo;
-        surface.configure(&gpu.device, &config);
-
-        let mut renderer = Renderer::new(&gpu, config.format);
+        let gpu = Gpu::with_instance(crate::gpu::new_instance(), None)?;
+        let mut renderer = Renderer::new(&gpu, PREFERRED_FORMAT);
         let fmt = format_for_clip(&clip);
         renderer.set_format(&fmt)?;
-        drop(init_guard);
 
         let frame_bytes = (fmt.width * fmt.height * 2) as usize;
         let fps = clip.playback_fps();
@@ -157,6 +161,38 @@ impl Player {
             window,
             gpu.adapter.get_info().name
         ));
+        let engine = Engine::new(Arc::new(ClipProvider::new(clip.clone())), threads, window);
+        Ok(Prepared { gpu, renderer, format: PREFERRED_FORMAT, fmt, engine, clip, fps, init_guard })
+    }
+
+    /// Finishes a [`Prepared`] player on the thread that owns the window (surface, audio device).
+    ///
+    /// # Safety
+    /// `target` must refer to a live native view/window that outlives the returned player.
+    pub unsafe fn attach(
+        prepared: Prepared,
+        target: wgpu::SurfaceTargetUnsafe,
+        width: u32,
+        height: u32,
+    ) -> Result<Self, String> {
+        let Prepared { gpu, mut renderer, format, fmt, mut engine, clip, fps, init_guard } = prepared;
+        let surface = gpu.instance.create_surface_unsafe(target).map_err(|e| format!("surface: {e}"))?;
+        let mut config = surface
+            .get_default_config(&gpu.adapter, width.max(1), height.max(1))
+            .ok_or("surface is not supported by the GPU adapter")?;
+        // The shader applies the Rec.709 curve itself, so the surface must not be an sRGB format.
+        let caps = surface.get_capabilities(&gpu.adapter);
+        if let Some(f) = caps.formats.iter().copied().find(|f| !f.is_srgb()) {
+            config.format = f;
+        }
+        config.present_mode = wgpu::PresentMode::Fifo;
+        surface.configure(&gpu.device, &config);
+        if config.format != format {
+            renderer = Renderer::new(&gpu, config.format);
+            renderer.set_format(&fmt)?;
+        }
+        drop(init_guard);
+
         let audio = match AudioOutput::for_clip(&clip) {
             Ok(a) => a,
             Err(e) => {
@@ -167,13 +203,25 @@ impl Player {
         };
         let rt = clip.runtime();
         let (look, conform) = (rt.look, rt.conform);
-        let mut engine = Engine::new(Arc::new(ClipProvider::new(clip.clone())), threads, window);
         if let Some(a) = &audio {
             engine.set_audio(a.core.clone());
         }
         // A conformed clip plays slowed down (or sped up): its sound would not line up.
         engine.set_rate(fps, conform.is_none());
         Ok(Self { gpu, surface, config, renderer, engine, audio, clip, look, conform, dirty: true, has_picture: false, shown_frame: None })
+    }
+
+    /// Prepare and attach in one go (blocks the calling thread for the whole start-up).
+    ///
+    /// # Safety
+    /// `target` must refer to a live native view/window that outlives the returned player.
+    pub unsafe fn new(
+        clip: Arc<MountedClip>,
+        target: wgpu::SurfaceTargetUnsafe,
+        width: u32,
+        height: u32,
+    ) -> Result<Self, String> {
+        Self::attach(Self::prepare(clip)?, target, width, height)
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {

@@ -4838,7 +4838,7 @@ mod win_gui {
                     })
                 };
                 if let Some((vfs, title)) = target {
-                    if let Err(e) = player_win::open(vfs, c_idx, &title, 0) {
+                    if let Err(e) = player_win::open(hwnd, vfs, c_idx, &title, 0) {
                         cinefs_core::log_warn!("player: {e}");
                         set_status(hwnd, format!("Could not open the player: {e}"), true);
                     }

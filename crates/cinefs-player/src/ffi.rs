@@ -59,6 +59,89 @@ pub unsafe extern "C" fn cinefs_player_create(
     }
 }
 
+/// First half of opening a player, which needs no view: GPU device, shaders, decoder threads.
+/// Slow, so call it from a background thread; finish with `cinefs_player_create_prepared` on the
+/// main thread. Returns `NULL` on failure (message in `out_error`, free with `cinefs_free_string`).
+/// The mount `handle` must outlive the result.
+#[cfg(target_os = "macos")]
+#[no_mangle]
+pub unsafe extern "C" fn cinefs_player_prepare(
+    handle: *const CineFsMountHandle,
+    clip_index: usize,
+    out_error: *mut *mut c_char,
+) -> *mut crate::player::Prepared {
+    if !out_error.is_null() {
+        *out_error = ptr::null_mut();
+    }
+    if handle.is_null() {
+        set_error(out_error, "null argument");
+        return ptr::null_mut();
+    }
+    let mount = &*handle;
+    let Some(clip) = mount.vfs.clips.get(clip_index).cloned() else {
+        set_error(out_error, "clip index out of range");
+        return ptr::null_mut();
+    };
+    // A panic must not unwind across the C boundary (that aborts the whole app).
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Player::prepare(clip)))
+        .unwrap_or_else(|_| Err("the GPU player crashed while starting".to_string()));
+    match result {
+        Ok(p) => Box::into_raw(Box::new(p)),
+        Err(e) => {
+            crate::log_warn(&format!("player prepare failed: {e}"));
+            set_error(out_error, &e);
+            ptr::null_mut()
+        }
+    }
+}
+
+/// Second half (main thread): attaches a prepared player to `ns_view`. Consumes `prepared`,
+/// whether it succeeds or not.
+#[cfg(target_os = "macos")]
+#[no_mangle]
+pub unsafe extern "C" fn cinefs_player_create_prepared(
+    prepared: *mut crate::player::Prepared,
+    ns_view: *mut c_void,
+    width: u32,
+    height: u32,
+    out_error: *mut *mut c_char,
+) -> *mut Player {
+    use raw_window_handle::{AppKitDisplayHandle, AppKitWindowHandle, RawDisplayHandle, RawWindowHandle};
+    if !out_error.is_null() {
+        *out_error = ptr::null_mut();
+    }
+    if prepared.is_null() {
+        set_error(out_error, "null argument");
+        return ptr::null_mut();
+    }
+    let prepared = *Box::from_raw(prepared);
+    let Some(view) = ptr::NonNull::new(ns_view) else {
+        set_error(out_error, "null argument");
+        return ptr::null_mut();
+    };
+    let target = wgpu::SurfaceTargetUnsafe::RawHandle {
+        raw_display_handle: Some(RawDisplayHandle::AppKit(AppKitDisplayHandle::new())),
+        raw_window_handle: RawWindowHandle::AppKit(AppKitWindowHandle::new(view)),
+    };
+    match Player::attach(prepared, target, width, height) {
+        Ok(p) => Box::into_raw(Box::new(p)),
+        Err(e) => {
+            crate::log_warn(&format!("player create failed: {e}"));
+            set_error(out_error, &e);
+            ptr::null_mut()
+        }
+    }
+}
+
+/// Frees a prepared player that was never attached (the window closed first).
+#[cfg(target_os = "macos")]
+#[no_mangle]
+pub unsafe extern "C" fn cinefs_player_prepared_free(prepared: *mut crate::player::Prepared) {
+    if !prepared.is_null() {
+        drop(Box::from_raw(prepared));
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn cinefs_player_destroy(p: *mut Player) {
     if !p.is_null() {

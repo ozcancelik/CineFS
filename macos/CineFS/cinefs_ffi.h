@@ -136,6 +136,12 @@ void cinefs_export_free(CineFsExportJob* job); /* does not stop the export */
 /* ---- GPU player (wgpu). All calls must be made from the main thread. ---- */
 typedef struct CineFsPlayer CineFsPlayer;
 CineFsPlayer* cinefs_player_create(const CineFsMountHandle* handle, size_t clip_index, void* ns_view, uint32_t width, uint32_t height, char** out_error);
+/* Two-step open: prepare (GPU device, shaders, decoder threads) is slow and may run on a background
+   thread; create_prepared (main thread) attaches the result to the view and consumes it. */
+typedef struct CineFsPrepared CineFsPrepared;
+CineFsPrepared* cinefs_player_prepare(const CineFsMountHandle* handle, size_t clip_index, char** out_error);
+CineFsPlayer* cinefs_player_create_prepared(CineFsPrepared* prepared, void* ns_view, uint32_t width, uint32_t height, char** out_error);
+void cinefs_player_prepared_free(CineFsPrepared* prepared); /* a prepared player that was never attached */
 void cinefs_player_destroy(CineFsPlayer* p);
 void cinefs_player_resize(CineFsPlayer* p, uint32_t width, uint32_t height);
 uint32_t cinefs_player_tick(CineFsPlayer* p); /* 1 if a frame was drawn */

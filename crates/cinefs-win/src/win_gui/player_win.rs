@@ -68,6 +68,8 @@ const CS_DBLCLKS: u32 = 0x0008;
 const WM_APP_TICK: u32 = 0x8000 + 17;
 /// A still export finished; `lParam` is a `Box<StillDone>`.
 const WM_APP_STILL: u32 = 0x8000 + 18;
+/// The GPU player is prepared (on a worker thread); `lParam` is a `Box<Result<Prepared, String>>`.
+const WM_APP_PREPARED: u32 = 0x8000 + 19;
 const WS_CHILD: u32 = 0x4000_0000;
 const WS_CLIPSIBLINGS: u32 = 0x0400_0000;
 const GWLP_USERDATA: i32 = -21;
@@ -157,6 +159,28 @@ thread_local! {
     static OPEN: RefCell<Vec<(usize, Arc<CineFs>, usize)>> = const { RefCell::new(Vec::new()) };
 }
 
+/// A player window that exists but is still waiting for its GPU player (UI thread only).
+struct Opening {
+    hwnd: usize,
+    video: usize,
+    vfs: Arc<CineFs>,
+    clip: Arc<MountedClip>,
+    clip_index: usize,
+    title: String,
+    start_frame: usize,
+    dpi: i32,
+    video_w: i32,
+    video_h: i32,
+    /// The main window, for the status line.
+    main: usize,
+}
+
+thread_local! {
+    static PENDING: RefCell<Vec<Opening>> = const { RefCell::new(Vec::new()) };
+}
+
+const OPENING_STATUS: &str = "Opening player…";
+
 unsafe fn win_state<'a>(hwnd: *mut c_void) -> Option<&'a mut PlayerWin> {
     (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut PlayerWin).as_mut()
 }
@@ -207,7 +231,17 @@ unsafe fn register_classes() {
 
 /// Opens a player for clip `clip_index` of `vfs`, starting at `start_frame` (the frame the clip
 /// preview was scrubbed to). Errors are returned for the status banner.
-pub(super) unsafe fn open(vfs: Arc<CineFs>, clip_index: usize, title: &str, start_frame: usize) -> Result<(), String> {
+pub(super) unsafe fn open(
+    main: *mut c_void,
+    vfs: Arc<CineFs>,
+    clip_index: usize,
+    title: &str,
+    start_frame: usize,
+) -> Result<(), String> {
+    // A second click while the first player is still starting must not open another one.
+    if PENDING.with(|p| p.borrow().iter().any(|o| Arc::ptr_eq(&o.vfs, &vfs) && o.clip_index == clip_index)) {
+        return Ok(());
+    }
     if let Some(existing) = OPEN.with(|o| {
         o.borrow()
             .iter()
@@ -225,8 +259,6 @@ pub(super) unsafe fn open(vfs: Arc<CineFs>, clip_index: usize, title: &str, star
     }
     let clip: Arc<MountedClip> = vfs.clips.get(clip_index).cloned().ok_or("clip index out of range")?;
     let prefs = crate::settings::Settings::load(&settings_path());
-    let clip_look = clip.look();
-    let as_shot = clip.as_shot_kelvin_tint();
     register_classes();
     let h_inst = GetModuleHandleW(ptr::null());
 
@@ -282,6 +314,101 @@ pub(super) unsafe fn open(vfs: Arc<CineFs>, clip_index: usize, title: &str, star
         return Err("could not create the video view".into());
     }
 
+    // The window exists (still hidden); the slow part of the player (GPU device, shaders, decoder
+    // threads) is prepared on a worker thread so the UI never freezes. `finish_open` continues
+    // when `WM_APP_PREPARED` arrives.
+    PENDING.with(|p| {
+        p.borrow_mut().push(Opening {
+            hwnd: hwnd as usize,
+            video: video as usize,
+            vfs: vfs.clone(),
+            clip: clip.clone(),
+            clip_index,
+            title: title.to_string(),
+            start_frame,
+            dpi,
+            video_w,
+            video_h,
+            main: main as usize,
+        })
+    });
+    let hw = hwnd as usize;
+    let worker_clip = clip.clone();
+    let spawned = std::thread::Builder::new().name("cinefs-player-prepare".into()).spawn(move || {
+        let t0 = Instant::now();
+        cinefs_core::log_info!("player: preparing (GPU, shaders, decoder threads)…");
+        // A panic here must still reach the window, or it would wait for the result forever.
+        let result = catch_unwind(AssertUnwindSafe(|| Player::prepare(worker_clip))).unwrap_or_else(|p| {
+            let what = p
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string()))
+                .unwrap_or_else(|| "unknown panic".into());
+            Err(format!("the GPU player crashed while starting: {what}"))
+        });
+        cinefs_core::log_info!("player: prepared in {} ms (ok = {})", t0.elapsed().as_millis(), result.is_ok());
+        let boxed = Box::into_raw(Box::new(result));
+        // The window may be gone by now: then nobody receives the result, so free it here.
+        if unsafe { PostMessageW(hw as *mut c_void, WM_APP_PREPARED, 0, boxed as isize) } == 0 {
+            drop(unsafe { Box::from_raw(boxed) });
+        }
+    });
+    if let Err(e) = spawned {
+        PENDING.with(|p| p.borrow_mut().retain(|o| o.hwnd != hwnd as usize));
+        DestroyWindow(hwnd);
+        return Err(format!("could not start the player: {e}"));
+    }
+    if !main.is_null() {
+        set_status(main, OPENING_STATUS.to_string(), false);
+    }
+    Ok(())
+}
+
+/// Second half of opening a player (UI thread): the GPU player is prepared, so attach it to the
+/// window's video child, show the window and start playing.
+unsafe fn finish_open(hwnd: *mut c_void, prepared: Result<cinefs_player::player::Prepared, String>) {
+    let Some(opening) = PENDING.with(|p| {
+        let mut p = p.borrow_mut();
+        p.iter().position(|o| o.hwnd == hwnd as usize).map(|i| p.remove(i))
+    }) else {
+        return; // the window was destroyed meanwhile; `prepared` is dropped here
+    };
+    let main = opening.main as *mut c_void;
+    // Drop the "Opening player…" line again (only if nothing newer replaced it).
+    if !main.is_null() {
+        if let Ok(mut g) = APP_STATE.lock() {
+            if let Some(st) = g.as_mut() {
+                if matches!(&st.status_message, Some((m, false)) if m == OPENING_STATUS) {
+                    st.status_message = None;
+                }
+            }
+        }
+        InvalidateRect(main, ptr::null(), 0);
+    }
+    let result = match prepared {
+        Ok(prepared) => attach_player(hwnd, &opening, prepared),
+        Err(e) => {
+            DestroyWindow(hwnd);
+            Err(format!("GPU player: {e}"))
+        }
+    };
+    if let Err(e) = result {
+        cinefs_core::log_warn!("player: {e}");
+        if !main.is_null() {
+            set_status(main, format!("Could not open the player: {e}"), true);
+        }
+    }
+}
+
+unsafe fn attach_player(hwnd: *mut c_void, o: &Opening, prepared: cinefs_player::player::Prepared) -> Result<(), String> {
+    let video = o.video as *mut c_void;
+    let (vfs, clip, clip_index, start_frame, dpi, video_w, video_h) =
+        (o.vfs.clone(), o.clip.clone(), o.clip_index, o.start_frame, o.dpi, o.video_w, o.video_h);
+    let title = o.title.as_str();
+    let prefs = crate::settings::Settings::load(&settings_path());
+    let clip_look = clip.look();
+    let as_shot = clip.as_shot_kelvin_tint();
+    let h_inst = GetModuleHandleW(ptr::null());
     let Some(handle) = NonZeroIsize::new(video as isize) else {
         DestroyWindow(hwnd);
         return Err("invalid video window".into());
@@ -292,7 +419,8 @@ pub(super) unsafe fn open(vfs: Arc<CineFs>, clip_index: usize, title: &str, star
         raw_display_handle: Some(RawDisplayHandle::Windows(WindowsDisplayHandle::new())),
         raw_window_handle: RawWindowHandle::Win32(wh),
     };
-    let player = match Player::new(clip.clone(), target, video_w as u32, video_h as u32) {
+    cinefs_core::log_info!("player: attaching to the window");
+    let player = match Player::attach(prepared, target, video_w as u32, video_h as u32) {
         Ok(p) => p,
         Err(e) => {
             DestroyWindow(hwnd);
@@ -1476,7 +1604,12 @@ unsafe fn paint_bar(st: &mut PlayerWin, hdc_win: *mut c_void, client_w: i32, cli
 
         let info_w = scale_dpi(if dropped > 0 { 250 } else { 170 }, dpi);
         let info_r = Rect { left: (right - info_w).max(play_r.right + pad), top: 0, right, bottom: bar_h };
-        let mut info = format!("{}  {}/{}", timecode(pos, fps), pos.round() as usize + 1, n);
+        // Until the first decoded frame is on screen (a slow drive can take a while).
+        let mut info = if st.player.has_picture() {
+            format!("{}  {}/{}", timecode(pos, fps), pos.round() as usize + 1, n)
+        } else {
+            String::from("Loading…")
+        };
         if dropped > 0 {
             info.push_str(&format!("  dropped {dropped}"));
         }
@@ -1581,6 +1714,11 @@ unsafe extern "system" fn player_proc(hwnd: *mut c_void, msg: u32, w_param: usiz
                     }
                 }
             }
+            0
+        }
+        WM_APP_PREPARED => {
+            let prepared = *Box::from_raw(l_param as *mut Result<cinefs_player::player::Prepared, String>);
+            finish_open(hwnd, prepared);
             0
         }
         WM_APP_STILL => {
@@ -1705,6 +1843,7 @@ unsafe extern "system" fn player_proc(hwnd: *mut c_void, msg: u32, w_param: usiz
             0
         }
         WM_DESTROY => {
+            PENDING.with(|p| p.borrow_mut().retain(|o| o.hwnd != hwnd as usize));
             destroy_state(hwnd);
             0
         }

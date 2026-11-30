@@ -641,20 +641,32 @@ final class PlayerController: ObservableObject {
     private var attached = false
     private var closed = false
 
-    /// Called while the window is being built. Creating the GPU player (device, shaders, audio
-    /// output) blocks the main thread, so it waits one runloop turn: the window appears at the
-    /// click and the delay shows up as a spinner inside it instead of a dead click.
+    /// Called while the window is being built. Opening a player is slow (GPU device, shader
+    /// compilation, decoder threads, and a slow source drive for the first frame), so the work is
+    /// split: `cinefs_player_prepare` runs on a background thread while the window is already on
+    /// screen with its loading indicator, and only attaching to the view (fast) runs on the main
+    /// thread.
     func attach(view: NSView) {
-        guard !attached else { return }
+        guard !attached, let item else { return }
         attached = true
+        // The main thread stays free now, so this timer fires on time; quick opens never see it.
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
             guard let self, self.loading, self.error == nil else { return }
             self.showSpinner = true
         }
-        DispatchQueue.main.async { [weak self, weak view] in
-            guard let self, let view else { return }
-            CATransaction.flush() // put the empty window on screen before blocking
-            self.start(view: view)
+        let handle = item.handle
+        let index = clipIndex
+        DispatchQueue.global(qos: .userInitiated).async { [weak self, weak view] in
+            var err: UnsafeMutablePointer<CChar>? = nil
+            let prepared = cinefs_player_prepare(handle, index, &err)
+            DispatchQueue.main.async {
+                guard let self else {
+                    if let prepared { cinefs_player_prepared_free(prepared) }
+                    if let err { cinefs_free_string(err) }
+                    return
+                }
+                self.start(view: view, prepared: prepared, error: err)
+            }
         }
     }
 
@@ -663,15 +675,31 @@ final class PlayerController: ObservableObject {
         showSpinner = false
     }
 
-    private func start(view: NSView) {
-        guard !closed, player == nil, let item else { return }
-        var err: UnsafeMutablePointer<CChar>? = nil
-        let (w, h) = pendingSize
-        player = cinefs_player_create(item.handle, clipIndex, Unmanaged.passUnretained(view).toOpaque(), w, h, &err)
-        if player == nil {
+    /// Main thread: attaches the prepared player to the view and starts playback.
+    private func start(view: NSView?, prepared: OpaquePointer?, error err: UnsafeMutablePointer<CChar>?) {
+        guard !closed, player == nil, let view, let item else {
+            // The window closed while the player was being prepared.
+            if let prepared { cinefs_player_prepared_free(prepared) }
+            if let err { cinefs_free_string(err) }
+            return
+        }
+        guard let prepared else {
             if let err {
                 error = String(cString: err)
                 cinefs_free_string(err)
+            } else {
+                error = "Could not start the GPU player."
+            }
+            finishLoading()
+            return
+        }
+        var attachErr: UnsafeMutablePointer<CChar>? = nil
+        let (w, h) = pendingSize
+        player = cinefs_player_create_prepared(prepared, Unmanaged.passUnretained(view).toOpaque(), w, h, &attachErr)
+        if player == nil {
+            if let attachErr {
+                error = String(cString: attachErr)
+                cinefs_free_string(attachErr)
             } else {
                 error = "Could not start the GPU player."
             }
