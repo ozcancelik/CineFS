@@ -93,11 +93,51 @@ pub struct Gpu {
     pub queue: wgpu::Queue,
 }
 
+/// Instance limited to the native backends (DX12/Vulkan on Windows, Metal on macOS). The default
+/// instance also probes OpenGL, which crashes inside some old Intel OpenGL drivers.
+pub fn new_instance() -> wgpu::Instance {
+    #[cfg(windows)]
+    let backends = wgpu::Backends::DX12 | wgpu::Backends::VULKAN;
+    #[cfg(not(windows))]
+    let backends = wgpu::Backends::PRIMARY;
+    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
+    desc.backends = backends;
+    wgpu::Instance::new(desc)
+}
+
+/// Crash marker for GPU start-up. A native driver crash (access violation) cannot be caught in
+/// Rust, so a marker file is written before the risky calls and removed once they succeed. If it
+/// is still there on the next start, the previous start-up killed the process.
+pub struct InitGuard(std::path::PathBuf);
+
+impl InitGuard {
+    /// `Err` (once) when the previous GPU start-up crashed the app; the marker is cleared so the
+    /// next attempt (e.g. after a driver update) goes ahead.
+    pub fn begin() -> Result<Self, String> {
+        let path = cinefs_core::log::log_dir().join("gpu_init.pending");
+        if path.exists() {
+            let _ = std::fs::remove_file(&path);
+            crate::log_warn("previous GPU start-up crashed the app (gpu_init.pending was left behind)");
+            return Err("The graphics driver crashed the last time the player started. \
+                Update your graphics driver, then try again."
+                .into());
+        }
+        let _ = std::fs::create_dir_all(path.parent().unwrap_or(std::path::Path::new(".")));
+        let _ = std::fs::write(&path, b"1");
+        Ok(Self(path))
+    }
+}
+
+impl Drop for InitGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 impl Gpu {
     /// Creates a device; pass the target surface when presenting to a window so the adapter is compatible.
     pub fn new(surface: Option<&wgpu::Surface<'_>>) -> Result<Self, String> {
-        let instance = wgpu::Instance::default();
-        Self::with_instance(instance, surface)
+        Self::with_instance(new_instance(), surface)
     }
 
     pub fn with_instance(instance: wgpu::Instance, surface: Option<&wgpu::Surface<'_>>) -> Result<Self, String> {

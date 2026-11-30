@@ -122,7 +122,9 @@ impl Player {
         width: u32,
         height: u32,
     ) -> Result<Self, String> {
-        let instance = wgpu::Instance::default();
+        // Armed across the driver-facing calls only; a crash in there leaves the marker behind.
+        let init_guard = crate::gpu::InitGuard::begin()?;
+        let instance = crate::gpu::new_instance();
         let surface = instance.create_surface_unsafe(target).map_err(|e| format!("surface: {e}"))?;
         let gpu = Gpu::with_instance(instance, Some(&surface))?;
 
@@ -140,6 +142,7 @@ impl Player {
         let mut renderer = Renderer::new(&gpu, config.format);
         let fmt = format_for_clip(&clip);
         renderer.set_format(&fmt)?;
+        drop(init_guard);
 
         let frame_bytes = (fmt.width * fmt.height * 2) as usize;
         let fps = clip.playback_fps();
