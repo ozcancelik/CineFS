@@ -134,6 +134,34 @@ pub unsafe extern "C" fn cinefs_player_set_volume(p: *mut Player, volume: f32) {
     }
 }
 
+/// Number of preview output transforms (Rec.709 first = 0).
+#[no_mangle]
+pub extern "C" fn cinefs_output_transform_count() -> u32 {
+    crate::output::OutputTransform::ALL.len() as u32
+}
+
+/// Menu title of output transform `index` (static, NUL-terminated, never freed); `NULL` if out of range.
+#[no_mangle]
+pub extern "C" fn cinefs_output_transform_name(index: u32) -> *const std::os::raw::c_char {
+    use crate::output::OutputTransform as T;
+    match T::ALL.get(index as usize) {
+        Some(T::Rec709) => c"Rec.709".as_ptr(),
+        Some(T::DaVinciIntermediate) => c"DaVinci Intermediate / Wide Gamut".as_ptr(),
+        Some(T::CanonLog3) => c"Canon Log 3 / Cinema Gamut".as_ptr(),
+        Some(T::SLog3) => c"S-Log3 / S-Gamut3.Cine".as_ptr(),
+        Some(T::LogC3) => c"ARRI LogC3 / Wide Gamut 3".as_ptr(),
+        None => std::ptr::null(),
+    }
+}
+
+/// Selects the preview output transform (index from the list above). Preview only.
+#[no_mangle]
+pub unsafe extern "C" fn cinefs_player_set_output(p: *mut Player, index: u32) {
+    if let Some(p) = p.as_mut() {
+        p.set_output(crate::output::OutputTransform::from_index(index));
+    }
+}
+
 /// Reads the transport state. Any output pointer may be `NULL`.
 #[no_mangle]
 pub unsafe extern "C" fn cinefs_player_state(

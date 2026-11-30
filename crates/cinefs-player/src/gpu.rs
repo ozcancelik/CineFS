@@ -3,6 +3,7 @@
 //! ([`Grade`]) and the Rec.709 transfer curve. Clarity adds a pass that box-averages the linear
 //! image into a small texture used as the local average.
 
+use crate::output::OutputTransform;
 use bytemuck::{Pod, Zeroable};
 
 /// Preview-only adjustments applied in the display pass, each -1 .. 1 (0 = neutral).
@@ -64,9 +65,14 @@ struct GradeParams {
     vibrance: f32,
     clarity: f32,
     shoulder: f32,
-    _pad: f32,
+    /// [`OutputTransform::index`]; 0 = Rec.709.
+    curve: u32,
     blur_texel: [f32; 2],
     _pad2: [f32; 2],
+    /// Rec.709 -> output gamut matrix rows (xyz used).
+    gm0: [f32; 4],
+    gm1: [f32; 4],
+    gm2: [f32; 4],
 }
 
 #[repr(C)]
@@ -188,6 +194,7 @@ pub struct Renderer {
     grade_params: wgpu::Buffer,
     reduce_params: wgpu::Buffer,
     res: Option<Resources>,
+    output: OutputTransform,
 }
 
 impl Renderer {
@@ -340,6 +347,18 @@ impl Renderer {
             grade_params,
             reduce_params,
             res: None,
+            output: OutputTransform::default(),
+        }
+    }
+
+    /// Chooses the preview transfer curve / gamut (takes effect at the next draw).
+    pub fn set_output(&mut self, output: OutputTransform) {
+        if self.output == output {
+            return;
+        }
+        self.output = output;
+        if let Some(fmt) = self.res.as_ref().map(|r| r.fmt.clone()) {
+            self.write_params(&fmt);
         }
     }
 
@@ -461,6 +480,7 @@ impl Renderer {
 
         let small = self.res.as_ref().map_or((1, 1), |r| r.small_size);
         let gr = &fmt.grade;
+        let gm = self.output.gamut_matrix();
         let gp = GradeParams {
             contrast: gr.contrast,
             highlights: gr.highlights,
@@ -468,10 +488,14 @@ impl Renderer {
             saturation: gr.saturation,
             vibrance: gr.vibrance,
             clarity: gr.clarity,
-            shoulder: if fmt.highlight_recovery { 1.0 } else { 0.0 },
-            _pad: 0.0,
+            // A log curve needs its highlight headroom, so the soft roll-off is Rec.709 only.
+            shoulder: if fmt.highlight_recovery && !self.output.is_log() { 1.0 } else { 0.0 },
+            curve: self.output.index(),
             blur_texel: [1.0 / small.0 as f32, 1.0 / small.1 as f32],
             _pad2: [0.0; 2],
+            gm0: [gm[0], gm[1], gm[2], 0.0],
+            gm1: [gm[3], gm[4], gm[5], 0.0],
+            gm2: [gm[6], gm[7], gm[8], 0.0],
         };
         self.queue.write_buffer(&self.grade_params, 0, bytemuck::bytes_of(&gp));
     }
@@ -831,5 +855,68 @@ mod tests {
         // 1408 x (846*3) is portrait: in a 1000x500 window it must be pillarboxed.
         let (x, _, w, h) = r.fit_viewport(1000, 500);
         assert!(x > 0.0 && (h - 500.0).abs() <= 1.0 && w < 1000.0);
+    }
+
+    /// The WGSL curves and gamut matrix must agree with the reference in `output.rs`.
+    #[test]
+    fn output_transforms_match_reference() {
+        let Ok(gpu) = Gpu::new(None) else { return };
+        let (w, h) = (32u32, 32u32);
+        let white = 4095.0f32;
+        let cfa = [0u32, 1, 1, 2];
+        // Linear Rec.709 test colours, from deep shadow to several stops over white.
+        let colours = [[0.002f32, 0.004, 0.003], [0.02, 0.01, 0.015], [0.18, 0.18, 0.18], [0.30, 0.15, 0.08], [0.9, 0.5, 0.2], [2.0, 1.0, 0.6]];
+        for t in OutputTransform::ALL {
+            for rgb in colours {
+                // The mosaic is 12-bit; pre-scale by 1/4 and use the exposure gain to reach > 1.0.
+                let gain = 4.0f32;
+                let mut mosaic = vec![0u16; (w * h) as usize];
+                for y in 0..h {
+                    for x in 0..w {
+                        let c = cfa[((y & 1) * 2 + (x & 1)) as usize] as usize;
+                        mosaic[(y * w + x) as usize] = (rgb[c] / gain * white).round() as u16;
+                    }
+                }
+                let fmt = FrameFormat {
+                    width: w,
+                    height: h,
+                    cfa,
+                    black: 0.0,
+                    white,
+                    wb: [1.0; 3],
+                    matrix: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+                    exposure: gain,
+                    highlight_recovery: false,
+                    grade: Grade::default(),
+                    stretch_y: 1.0,
+                };
+                let mut r = Renderer::new(&gpu, wgpu::TextureFormat::Rgba32Float);
+                r.set_format(&fmt).unwrap();
+                r.set_output(t);
+                r.upload(&mosaic);
+                let (rw, _, px) = r.render_full_rgba32f().unwrap();
+                let i = ((16 * rw + 16) * 4) as usize;
+                // What was actually put in (the 12-bit mosaic rounds), through the reference.
+                let lin: Vec<f64> = (0..3)
+                    .map(|c| ((rgb[c] / gain * white).round() / white * gain) as f64)
+                    .collect();
+                let m = t.gamut_matrix_f64();
+                for c in 0..3 {
+                    let v = m[c * 3] * lin[0] + m[c * 3 + 1] * lin[1] + m[c * 3 + 2] * lin[2];
+                    let want = t.encode(v).clamp(0.0, 1.0);
+                    let got = px[i + c] as f64;
+                    assert!((got - want).abs() < 4e-3, "{t:?} {rgb:?} ch{c}: GPU {got:.5}, reference {want:.5}");
+                }
+            }
+        }
+    }
+
+    /// Rec.709 output must be exactly what the display produced before output transforms existed.
+    #[test]
+    fn rec709_output_is_unchanged_by_default() {
+        let Ok(gpu) = Gpu::new(None) else { return };
+        let grey = render_flat(&gpu, [0.18, 0.18, 0.18], Grade::default());
+        // Rec.709 OETF of 0.18 = 0.4090 -> 104/255.
+        assert!((grey[1] - 104).abs() <= 1, "{grey:?}");
     }
 }

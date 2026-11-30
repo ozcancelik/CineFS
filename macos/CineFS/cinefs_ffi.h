@@ -147,6 +147,9 @@ void cinefs_player_seek(CineFsPlayer* p, double frame);
 void cinefs_player_set_loop(CineFsPlayer* p, uint32_t on);
 uint32_t cinefs_player_has_audio(const CineFsPlayer* p); /* 1 if sound is playing through an output device */
 void cinefs_player_set_volume(CineFsPlayer* p, float volume); /* 0.0 (muted) .. 1.0 */
+uint32_t cinefs_output_transform_count(void); /* preview output transforms; 0 = Rec.709 */
+const char* cinefs_output_transform_name(uint32_t index); /* static string, do not free; NULL if out of range */
+void cinefs_player_set_output(CineFsPlayer* p, uint32_t index); /* preview-only transfer curve / gamut */
 void cinefs_player_state(const CineFsPlayer* p, double* position, uint64_t* frame_count, double* fps, uint32_t* playing, uint64_t* dropped);
 uint64_t cinefs_player_shown_frame(const CineFsPlayer* p); /* index of the frame on screen */
 /* Called once when a still export ends: ok = 1 with the image size, or 0 with the reason in error

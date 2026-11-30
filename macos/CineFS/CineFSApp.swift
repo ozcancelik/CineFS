@@ -551,6 +551,20 @@ final class PlayerController: ObservableObject {
         didSet { UserDefaults.standard.set(muted, forKey: Self.mutedKey); applyVolume() }
     }
 
+    private static let outputKey = "com.ozcancelik.cinefs.playerOutput"
+
+    /// Preview output transform (0 = Rec.709), shared by every player window and remembered.
+    @Published var output: Int = {
+        let v = UserDefaults.standard.integer(forKey: PlayerController.outputKey)
+        return v >= 0 && v < OutputTransforms.count ? v : 0
+    }() {
+        didSet { UserDefaults.standard.set(output, forKey: Self.outputKey); applyOutput() }
+    }
+
+    private func applyOutput() {
+        if let p = player { cinefs_player_set_output(p, UInt32(output)) }
+    }
+
     private func applyVolume() {
         if let p = player { cinefs_player_set_volume(p, muted ? 0 : Float(volume)) }
     }
@@ -665,6 +679,7 @@ final class PlayerController: ObservableObject {
             return
         }
         cinefs_player_set_loop(player, 1)
+        applyOutput()
         loadLook()
         if startFrame > 0 { cinefs_player_seek(player, Double(startFrame)) }
         hasAudio = cinefs_player_has_audio(player) != 0
@@ -815,6 +830,7 @@ struct PlayerScreen: View {
                     .font(.system(size: 12, design: .monospaced))
                     .foregroundStyle(.secondary)
                 FrameRateChip(fps: c.clipFps) { c.setPlaybackRate(tag: $0) }
+                OutputChip(selection: $c.output)
                 if c.dropped > 0 {
                     Text(verbatim: "dropped \(c.dropped)")
                         .font(.system(size: 12, design: .monospaced))

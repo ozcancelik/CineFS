@@ -29,6 +29,8 @@ pub struct Settings {
     pub player_muted: bool,
     /// Player look bar (exposure / white balance) shown.
     pub player_show_look: bool,
+    /// Player preview output (`cinefs_player::output::OutputTransform::index`; 0 = Rec.709).
+    pub player_output: u8,
     /// High-frame-rate rule: 0 = off, 1.. = `cinefs_core::look::PLAYBACK_RATES[n - 1]`.
     pub conform_rule: u8,
 }
@@ -47,6 +49,7 @@ impl Default for Settings {
             player_volume: 1.0,
             player_muted: false,
             player_show_look: false,
+            player_output: 0,
             conform_rule: 0,
         }
     }
@@ -208,6 +211,12 @@ impl Settings {
                         s.player_muted = b;
                     }
                 }
+                "player_output" => {
+                    if let Ok(n) = v.parse::<u8>() {
+                        // Any index is stored; the player falls back to Rec.709 for unknown ones.
+                        s.player_output = n;
+                    }
+                }
                 "player_show_look" => {
                     if let Some(b) = parse_bool(v) {
                         s.player_show_look = b;
@@ -230,7 +239,7 @@ impl Settings {
         format!(
             "# CineFS preferences (defaults for clips mounted from now on)\n\
              mode={}\nauto_open_explorer={}\nstretch_bake={}\nfocus_fix={}\ndual_iso={}\nbad_pixels={}\nstripes={}\nstretch_mode={}\n\
-             player_volume={:.3}\nplayer_muted={}\nplayer_show_look={}\nconform_rule={}\n",
+             player_volume={:.3}\nplayer_muted={}\nplayer_show_look={}\nplayer_output={}\nconform_rule={}\n",
             mode_key(self.mode),
             self.auto_open_explorer as u8,
             self.stretch_bake as u8,
@@ -242,6 +251,7 @@ impl Settings {
             self.player_volume,
             self.player_muted as u8,
             self.player_show_look as u8,
+            self.player_output,
             self.conform_rule,
         )
     }
@@ -280,6 +290,7 @@ mod tests {
             player_volume: 0.25,
             player_muted: true,
             player_show_look: true,
+            player_output: 3,
             conform_rule: 2,
         };
         assert_eq!(Settings::parse(&s.to_text()), s);

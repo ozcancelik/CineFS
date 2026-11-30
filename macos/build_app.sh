@@ -46,6 +46,7 @@ for ARCH in ${MACOS_ARCHS}; do
         "${ROOT_DIR}/macos/CineFS/CineFSApp.swift" \
         "${ROOT_DIR}/macos/CineFS/LookPanel.swift" \
         "${ROOT_DIR}/macos/CineFS/FrameRate.swift" \
+        "${ROOT_DIR}/macos/CineFS/OutputTransform.swift" \
         "${ROOT_DIR}/macos/CineFS/Export.swift" \
         "${ROOT_DIR}/macos/CineFS/StillExport.swift" \
         "${ROOT_DIR}/target/${TRIPLE}/release/libcinefs_player.a" \

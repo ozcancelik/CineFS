@@ -16,6 +16,7 @@
 use super::*;
 use cinefs_core::look::{self, ClipLook};
 use cinefs_core::vfs::{CineFs, MountedClip};
+use cinefs_player::output::OutputTransform;
 use cinefs_player::player::Player;
 use cinefs_player::still::StillFormat;
 use cinefs_player::raw_window_handle::{
@@ -98,6 +99,8 @@ enum Part {
     Look,
     /// Frame-rate chip: opens the playback-rate menu.
     Fps,
+    /// Output chip: Rec.709 or a log curve (preview only).
+    Output,
     /// "Export Frame…" (camera).
     Still,
     /// "Frame saved" after an export: shows the file in Explorer.
@@ -121,6 +124,8 @@ struct PlayerWin {
     vfs: Arc<CineFs>,
     clip_index: usize,
     show_look: bool,
+    /// Preview output transform, shared by every player window (saved in the settings).
+    output: OutputTransform,
     look: ClipLook,
     /// As-shot white balance as (kelvin, tint); `None` when the clip has no colour matrix.
     as_shot: Option<(f32, f32)>,
@@ -299,6 +304,8 @@ pub(super) unsafe fn open(vfs: Arc<CineFs>, clip_index: usize, title: &str, star
         player.engine.seek(start_frame as f64);
     }
 
+    let mut player = player;
+    player.set_output(OutputTransform::from_index(prefs.player_output as u32));
     let has_audio = player.has_audio();
     let state = Box::new(PlayerWin {
         hwnd,
@@ -307,6 +314,7 @@ pub(super) unsafe fn open(vfs: Arc<CineFs>, clip_index: usize, title: &str, star
         vfs: vfs.clone(),
         clip_index,
         show_look: prefs.player_show_look,
+        output: OutputTransform::from_index(prefs.player_output as u32),
         look: clip_look,
         as_shot,
         look_parts: Vec::new(),
@@ -1140,6 +1148,18 @@ unsafe fn click(st: &mut PlayerWin, x: i32, y: i32) {
                 st.hover = None;
             }
         }
+        Some(Part::Output) => {
+            if let Some(&(_, r)) = st.parts.iter().find(|(p, _)| *p == Part::Output) {
+                let mut rc = Rect::default();
+                GetClientRect(st.hwnd, &mut rc);
+                let bar_top = rc.bottom - scale_dpi(BAR_H, st.dpi);
+                let chip_top = bar_top + (scale_dpi(BAR_H, st.dpi) - fps_chip_h(st.dpi)) / 2;
+                let mut pt = Point { x: r.left, y: chip_top - 4 };
+                ClientToScreen(st.hwnd, &mut pt);
+                st.hover = None;
+                choose_output(st, pt);
+            }
+        }
         Some(Part::Seek) => {
             st.drag = Some(Drag::Seek);
             SetCapture(st.hwnd);
@@ -1153,6 +1173,40 @@ unsafe fn click(st: &mut PlayerWin, x: i32, y: i32) {
         None => {}
     }
     invalidate_bar(st);
+}
+
+/// Output menu above the chip at screen point `pt`; applies and remembers the choice.
+unsafe fn choose_output(st: &mut PlayerWin, pt: Point) {
+    const MF_GRAYED: u32 = 0x0000_0001;
+    let menu = CreatePopupMenu();
+    if menu.is_null() {
+        return;
+    }
+    for (i, t) in OutputTransform::ALL.iter().enumerate() {
+        let label = wstr(t.name());
+        let flags = if *t == st.output { MF_STRING | MF_CHECKED } else { MF_STRING };
+        AppendMenuW(menu, flags, 1 + i, label.as_ptr());
+    }
+    AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
+    let note = wstr("For viewing only. Export Frame and the DNGs are not changed.");
+    AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, note.as_ptr());
+    let cmd = TrackPopupMenu(menu, TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RETURNCMD, pt.x, pt.y, 0, st.hwnd, ptr::null()) as usize;
+    DestroyMenu(menu);
+    if cmd == 0 {
+        return;
+    }
+    let chosen = OutputTransform::from_index((cmd - 1) as u32);
+    if chosen == st.output {
+        return;
+    }
+    st.output = chosen;
+    st.player.set_output(chosen);
+    let path = settings_path();
+    let mut s = crate::settings::Settings::load(&path);
+    s.player_output = chosen.index() as u8;
+    if let Err(e) = s.save(&path) {
+        cinefs_core::log_warn!("Could not save player output: {e}");
+    }
 }
 
 // ---- Still frame export ----
@@ -1394,6 +1448,29 @@ unsafe fn paint_bar(st: &mut PlayerWin, hdc_win: *mut c_void, client_w: i32, cli
             let chev_r = Rect { left: r.right - chevron_w - scale_dpi(4, dpi), right: r.right - scale_dpi(4, dpi), ..r };
             texts.push(('\u{E70D}'.to_string(), chev_r, COL_TEXT_MUTED, true, DT_CENTER | DT_VCENTER | DT_SINGLELINE));
             parts.push((Part::Fps, Rect { top: 0, bottom: bar_h, ..r }));
+            right = r.left - scale_dpi(10, dpi);
+        }
+
+        // Output chip: "Rec.709", or the log curve ("S-Log3") in amber.
+        {
+            let label = st.output.name().split(" / ").next().unwrap_or("Rec.709").to_string();
+            let chip_h = fps_chip_h(dpi);
+            let chip_w = scale_dpi(30 + 7 * label.chars().count() as i32, dpi);
+            let top = (bar_h - chip_h) / 2;
+            let r = Rect { left: right - chip_w, top, right, bottom: top + chip_h };
+            let hover = st.hover == Some(Part::Output);
+            let (bg, bd, fg) = if st.output.is_log() {
+                (COL_AMBER_BG, if hover { COL_AMBER_TEXT } else { COL_AMBER_BORDER }, COL_AMBER_TEXT)
+            } else {
+                (if hover { COL_BTN_SEC_HOVER } else { COL_BTN_SEC }, COL_BTN_SEC_BORDER, COL_TEXT_SECONDARY)
+            };
+            canvas.draw_rounded_rect(r.left, r.top, chip_w, chip_h, chip_h as f32 / 2.0, bg, 255, Some((bd, 1.0)));
+            let chevron_w = scale_dpi(18, dpi);
+            let text_r = Rect { left: r.left + scale_dpi(10, dpi), right: r.right - chevron_w, ..r };
+            texts.push((label, text_r, fg, false, DT_CENTER | DT_VCENTER | DT_SINGLELINE));
+            let chev_r = Rect { left: r.right - chevron_w - scale_dpi(4, dpi), right: r.right - scale_dpi(4, dpi), ..r };
+            texts.push(('\u{E70D}'.to_string(), chev_r, COL_TEXT_MUTED, true, DT_CENTER | DT_VCENTER | DT_SINGLELINE));
+            parts.push((Part::Output, Rect { top: 0, bottom: bar_h, ..r }));
             right = r.left - scale_dpi(10, dpi);
         }
 

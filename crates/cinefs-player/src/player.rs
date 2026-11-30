@@ -250,6 +250,12 @@ impl Player {
         self.audio.is_some() && self.engine.audio_active()
     }
 
+    /// Chooses the preview transfer curve / gamut; redraws the shown frame.
+    pub fn set_output(&mut self, output: crate::output::OutputTransform) {
+        self.renderer.set_output(output);
+        self.dirty = true;
+    }
+
     /// Output volume 0..1 (0 = muted; the audio clock keeps running).
     pub fn set_volume(&self, v: f32) {
         if let Some(a) = &self.audio {
