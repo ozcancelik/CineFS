@@ -45,6 +45,15 @@ mounts through the NFS client that is built into macOS.
 3. Import those folders into DaVinci Resolve, Premiere Pro or After Effects like any CinemaDNG footage.
 4. Keep CineFS running while you edit; unmount from CineFS when you are done.
 
+Click a mounted clip to open the player. Its adjustments sidebar sets exposure, white balance,
+contrast, highlights, shadows, saturation, vibrance, clarity and highlight recovery (remembered per
+clip), and a log output (DaVinci Intermediate, Canon Log 3, S-Log3, LogC3) for previewing. Exposure and white
+balance can optionally be written into the virtual DNGs as metadata; the other adjustments are
+preview-only. The playback frame rate can conform a high-frame-rate clip to 23.976, 24, 25, 29.97 or 30 fps:
+the player slows down and the DNGs carry the new `FrameRate`, so Resolve imports it as slow motion
+(the clip's `.wav` is hidden while conformed). **Export Frame** saves the current frame as PNG or TIFF,
+and a clip can be exported to a real CinemaDNG folder on disk from the app.
+
 ## Known limitations
 
 - **Focus pixels in unmapped readout modes:** when no bundled Magic Lantern map matches, CineFS
@@ -73,6 +82,8 @@ import, and support for MotionCam `.mcraw` and (experimentally) Blackmagic RAW `
 - **Native MotionCam `.mcraw` Support**: Pure-Rust MotionCam container v3 parser and block-level bitplane decoder (`compressionType = 7` and legacy `6`), mapping dual-illuminant `ColorMatrix1/2`, `ForwardMatrix1/2`, `AsShotNeutral`, dynamic black/white levels, and audio packets directly into virtual CinemaDNG + BWF WAV.
 - **Experimental Blackmagic RAW `.braw` Support**: Independent, pure-Rust reader for `.braw` clips that decodes frames to 12-bit Bayer and serves them as virtual CinemaDNG (see [Known limitations](#known-limitations)). See [Trademarks & affiliation](#trademarks--affiliation).
 - **Broadcast WAV (BWF) Audio**: `WAVI` + `AUDF` (and `.mcraw` `AUDIO_DATA`) blocks are presented as a virtual `.wav` file with embedded `bext` and `iXML` timecode chunks so DaVinci Resolve automatically syncs audio to the CinemaDNG sequence.
+- **Player Adjustments & Slow-Motion Conform**: Per-clip look (exposure, white balance, tone, colour, detail) with optional DNG metadata, selectable log output, and playback frame rate conform that writes the new `FrameRate` into the DNGs.
+- **Export from the App**: Export a clip to a CinemaDNG folder with progress, cancel and free-space check, or save a still as PNG / TIFF; both on macOS and Windows.
 - **Zero-Extension macOS Mount**: Built-in user-space NFSv3 + MOUNTv3 server (`crates/cinefs-core/src/nfs.rs`) mounts virtual CinemaDNG volumes natively via `/sbin/mount_nfs` — no `macFUSE`, no kernel extensions (`kext`), no recovery mode, and no `sudo` required.
 - **Zero-Dependency Windows WinFsp Adapter**: Built-in WinFsp C ABI dispatcher (`crates/cinefs-core/src/winfsp.rs`) dynamically loads `winfsp-x64.dll` / `winfsp-a64.dll` at runtime and mounts virtual CinemaDNG volumes to drive letters (`Z:`, `Y:`) or folders.
 - **Adobe Premiere Pro & After Effects Compatible**: Full DNG 1.4 tag set (`DefaultCropSize`, `ActiveArea`, `DNGBackwardVersion`, `ForwardMatrix1/2`) plus a hybrid write overlay that persists Adobe Camera Raw `.xmp` sidecar settings next to the source clip while keeping `.pek`/`.DS_Store` temporary files in RAM.
@@ -142,10 +153,10 @@ The script downloads the WinFsp installer (it is embedded in `CineFS.exe`) and, 
 
 ### Releases
 
-CI (`.github/workflows/ci.yml`) runs the tests on every push. Pushing a version tag such as `v0.2.0`
+CI (`.github/workflows/ci.yml`) runs the tests on every push. Pushing a version tag such as `v0.3.0`
 builds both platforms (signing and notarizing the macOS app) and creates a draft GitHub Release. The version must
 first be updated in `Cargo.toml`, `macos/CineFS/Info.plist` and `windows/CineFS.iss`;
-`scripts/check_version.sh v0.2.0` checks that they agree.
+`scripts/check_version.sh v0.3.0` checks that they agree.
 
 ## Workspace layout
 
